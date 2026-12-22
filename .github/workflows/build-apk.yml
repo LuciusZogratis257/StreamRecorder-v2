@@ -1,0 +1,91 @@
+name: Build StreamRecorder Debug APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.11 (for Chaquopy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Download Android arm64 native binaries (FFmpeg + N_m3u8DL-RE)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          TMPDIR=$(mktemp -d)
+
+          echo "=== Fetching FFmpeg android-arm64 (Tyrrrz/FFmpegBin) ==="
+          FFMPEG_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/Tyrrrz/FFmpegBin/releases/latest" \
+            | jq -r '.assets[] | select(.name == "ffmpeg-android-arm64.zip") | .browser_download_url' | head -n 1)
+          if [ -n "$FFMPEG_URL" ]; then
+            curl -fL "$FFMPEG_URL" -o "$TMPDIR/ffmpeg.zip"
+            mkdir -p "$TMPDIR/ffmpeg"
+            unzip -q "$TMPDIR/ffmpeg.zip" -d "$TMPDIR/ffmpeg"
+            FFMPEG_BIN=$(find "$TMPDIR/ffmpeg" -type f -name "ffmpeg" | head -n 1)
+            if [ -n "$FFMPEG_BIN" ] && [ -s "$FFMPEG_BIN" ]; then
+              cp "$FFMPEG_BIN" app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+              chmod 755 app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+              echo "FFmpeg bundled OK: $(ls -lh app/src/main/jniLibs/arm64-v8a/libffmpeg.so)"
+            else
+              echo "::warning::ffmpeg binary not found inside zip"
+            fi
+          else
+            echo "::warning::Could not resolve ffmpeg-android-arm64.zip release URL"
+          fi
+
+          echo "=== Fetching N_m3u8DL-RE android-bionic-arm64 ==="
+          RE_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest" \
+            | jq -r '.assets[] | select(.name | test("android-bionic-arm64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+          if [ -n "$RE_URL" ]; then
+            curl -fL "$RE_URL" -o "$TMPDIR/re.tar.gz"
+            mkdir -p "$TMPDIR/re"
+            tar -xzf "$TMPDIR/re.tar.gz" -C "$TMPDIR/re"
+            RE_BIN=$(find "$TMPDIR/re" -type f -name "N_m3u8DL-RE*" | head -n 1)
+            if [ -n "$RE_BIN" ] && [ -s "$RE_BIN" ]; then
+              cp "$RE_BIN" app/src/main/jniLibs/arm64-v8a/libn_m3u8dl_re.so
+              chmod 755 app/src/main/jniLibs/arm64-v8a/libn_m3u8dl_re.so
+              echo "N_m3u8DL-RE bundled OK: $(ls -lh app/src/main/jniLibs/arm64-v8a/libn_m3u8dl_re.so)"
+            else
+              echo "::warning::N_m3u8DL-RE binary not found inside tar.gz"
+            fi
+          else
+            echo "::warning::Could not resolve android-bionic-arm64.tar.gz release URL"
+          fi
+
+          ls -la app/src/main/jniLibs/arm64-v8a
+          rm -rf "$TMPDIR"
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace --no-daemon
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamRecorder-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
