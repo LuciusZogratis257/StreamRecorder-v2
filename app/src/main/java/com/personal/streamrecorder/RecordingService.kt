@@ -71,18 +71,31 @@ class RecordingService : Service() {
             return
         }
         val pageUrl = req.stream.pageUrl.ifBlank { req.stream.url }
-        val isTikTok = pageUrl.contains("tiktok.com", ignoreCase = true)
-
-        if (isTikTok) {
+                if (isTikTok) {
             val exp = req.stream.expectedUser.trim().lowercase()
             val res = req.stream.resolvedUser.trim().lowercase()
-            if (!req.stream.isLive || exp.isBlank() || exp != res) {
-                val err = "Ese usuario no está en vivo o TikTok redirigió a otro live"
+            val fromWebView = req.stream.source != StreamSource.YT_DLP &&
+                (req.stream.format == StreamFormat.HLS || req.stream.format == StreamFormat.FLV)
+            val realRedirect = res.isNotBlank() && exp.isNotBlank() && res != exp
+
+            if (realRedirect) {
+                val err = "TikTok redirigió a otro live (@$res ≠ @$exp)"
                 _state.value = RecordingUiState(
                     statusText = "Abortado", lastError = err,
                     expectedUser = exp, resolvedUser = res,
                     roomId = req.stream.roomId, streamTitle = req.stream.titleHint,
-                    logs = listOf("[1/5] Entrada: $pageUrl", "[2/5] ABORTADO: $err")
+                    logs = listOf("[1/5] Entrada: $pageUrl", "ERROR: $err")
+                )
+                stopSelf()
+                return
+            }
+            if (!req.stream.isLive && !req.forceAllowUnverified && !fromWebView) {
+                val err = "No pude verificar si @$exp está en vivo (usa WebView o 'Grabar de todas formas')"
+                _state.value = RecordingUiState(
+                    statusText = "Sin verificar", lastError = err,
+                    expectedUser = exp, resolvedUser = res,
+                    roomId = req.stream.roomId, streamTitle = req.stream.titleHint,
+                    logs = listOf("[1/5] Entrada: $pageUrl", "ERROR: $err")
                 )
                 stopSelf()
                 return
@@ -99,11 +112,30 @@ class RecordingService : Service() {
         val rawExt = if (req.stream.format == StreamFormat.FLV) "flv" else "ts"
         val targetDisplay = if (req.remuxToMp4) "$baseName.mp4" else "$baseName.$rawExt"
 
+        val modeShort = if (req.startMode == StartMode.FROM_START) "desde el inicio" else "desde ahora"
+        val stamp = java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.US).format(java.util.Date())
+        val engineLabel = if (currentEngine == RecordEngine.YT_DLP && BinaryTools.isFfmpegAvailable(this)) {
+            "yt-dlp + FFmpeg"
+        } else {
+            currentEngine.label
+        }
+        val targetLabel = if (isTikTok) {
+            "@${req.stream.resolvedUser.ifBlank { req.stream.expectedUser.ifBlank { channel } }}"
+        } else {
+            pageUrl.removePrefix("https://").removePrefix("http://").removePrefix("www.").take(50)
+        }
+        val header = "=== $stamp | $engineLabel | $modeShort | $targetLabel ==="
+
         val initLogs = mutableListOf(
+            header,
             "[1/5] Entrada: $pageUrl",
-            "[2/5] Datos: esperado=@${req.stream.expectedUser.ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.ifBlank { channel }} room_id=${req.stream.roomId.ifBlank { "-" }} título='${req.stream.titleHint}' is_live=${req.stream.isLive}",
-            "[3/5] Modo=${req.startMode.logValue} • Motor=${currentEngine.label} → URL=${req.stream.url}"
+            "[2/5] Datos: esperado=@${req.stream.expectedUser.ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.ifBlank { channel }} room_id=${req.stream.roomId.ifBlank { "-" }} is_live=${req.stream.isLive}",
+            "[3/5] Modo=${req.startMode.logValue} • Motor=$engineLabel"
         )
+        if (isTikTok && (!req.stream.isLive || req.forceAllowUnverified)) {
+            initLogs.add("AVISO: grabación iniciada sin verificación completa de yt-dlp (WebView / override)")
+        }
+            
 
         _state.value = RecordingUiState(
             isRecording = true,
