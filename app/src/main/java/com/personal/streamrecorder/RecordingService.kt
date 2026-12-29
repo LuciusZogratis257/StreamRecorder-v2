@@ -533,5 +533,9 @@ class RecordingService : Service() {
         fun pause(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_PAUSE)) }
         fun resume(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_RESUME)) }
         fun stop(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_STOP)) }
+        fun clearLogs() {
+    _state.update { it.copy(logs = emptyList(), lastError = "") }
+        }
     }
 }
+
