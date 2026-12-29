@@ -22,14 +22,59 @@ object PythonBridge {
 
     suspend fun getVersions(context: Context): Pair<String, String> = withContext(Dispatchers.IO) {
         return@withContext try {
-            val py = ensureStarted(context)
-            val raw = py.getModule("extractor_bridge").callAttr("get_versions").toString()
+            val raw = ensureStarted(context).getModule("extractor_bridge").callAttr("get_versions").toString()
             val obj = JSONObject(raw)
-            val yt = obj.optString("yt_dlp", "")
-            val sl = obj.optString("streamlink", "")
-            yt to sl
+            obj.optString("yt_dlp", "") to obj.optString("streamlink", "")
         } catch (_: Throwable) {
             "" to ""
+        }
+    }
+
+    suspend fun resolveTikTokWithYtDlp(
+        context: Context,
+        url: String,
+        headers: Map<String, String>
+    ): TikTokResolveResult = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val py = ensureStarted(context)
+            val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
+            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
+            val raw = py.getModule("extractor_bridge")
+                .callAttr("resolve_tiktok_live", url, JSONObject(headers).toString(), cookieFile, ffPath)
+                .toString()
+            val o = JSONObject(raw)
+            val steps = mutableListOf<String>()
+            val stepsArr = o.optJSONArray("steps")
+            if (stepsArr != null) {
+                for (i in 0 until stepsArr.length()) steps.add(stepsArr.optString(i))
+            }
+            val hdrMap = mutableMapOf<String, String>()
+            val hdrObj = o.optJSONObject("headers")
+            if (hdrObj != null) hdrObj.keys().forEach { k -> hdrMap[k] = hdrObj.optString(k) }
+
+            TikTokResolveResult(
+                ok = o.optBoolean("ok", false),
+                inputUrl = o.optString("inputUrl", url),
+                expectedUser = o.optString("expectedUser", ""),
+                resolvedUser = o.optString("resolvedUser", ""),
+                title = o.optString("title", ""),
+                isLive = o.optBoolean("isLive", false),
+                roomId = o.optString("roomId", ""),
+                m3u8Url = o.optString("m3u8Url", ""),
+                qualityLabel = o.optString("qualityLabel", ""),
+                resolution = o.optString("resolution", ""),
+                bitrateKbps = o.optInt("bitrateKbps", 0),
+                headers = hdrMap,
+                rejectReason = o.optString("rejectReason", ""),
+                steps = steps
+            )
+        } catch (t: Throwable) {
+            TikTokResolveResult(
+                ok = false,
+                inputUrl = url,
+                rejectReason = "Ese usuario no está en vivo o TikTok redirigió a otro live",
+                steps = listOf("Error ejecutando yt-dlp: ${t.message}")
+            )
         }
     }
 
@@ -42,9 +87,8 @@ object PythonBridge {
             val py = ensureStarted(context)
             val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
             val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
-            val headersJson = JSONObject(headers).toString()
             val raw = py.getModule("extractor_bridge")
-                .callAttr("extract_with_ytdlp", url, headersJson, cookieFile, ffPath)
+                .callAttr("extract_with_ytdlp", url, JSONObject(headers).toString(), cookieFile, ffPath)
                 .toString()
             parseStreamsJson(raw, url, StreamSource.YT_DLP)
         } catch (_: Throwable) {
@@ -62,13 +106,8 @@ object PythonBridge {
             val cookiesMap = StorageHelper.getCookiesMap(url)
             val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
-                .callAttr(
-                    "extract_with_streamlink",
-                    url,
-                    JSONObject(headers).toString(),
-                    JSONObject(cookiesMap).toString(),
-                    ffPath
-                ).toString()
+                .callAttr("extract_with_streamlink", url, JSONObject(headers).toString(), JSONObject(cookiesMap).toString(), ffPath)
+                .toString()
             parseStreamsJson(raw, url, StreamSource.STREAMLINK)
         } catch (_: Throwable) {
             emptyList()
@@ -165,9 +204,7 @@ object PythonBridge {
             }
             val hdrMap = mutableMapOf<String, String>()
             val hdrObj = s.optJSONObject("headers")
-            if (hdrObj != null) {
-                hdrObj.keys().forEach { k -> hdrMap[k] = hdrObj.optString(k) }
-            }
+            if (hdrObj != null) hdrObj.keys().forEach { k -> hdrMap[k] = hdrObj.optString(k) }
             out.add(
                 StreamQuality(
                     id = "${defaultSource.name}_${s.optString("formatId")}_${url.hashCode()}",
@@ -183,7 +220,12 @@ object PythonBridge {
                     codecs = s.optString("codecs", ""),
                     headers = hdrMap,
                     titleHint = title,
-                    channelHint = channel
+                    channelHint = channel,
+                    domain = android.net.Uri.parse(url).host.orEmpty(),
+                    isLive = s.optBoolean("isLive", obj.optBoolean("is_live", false)),
+                    roomId = s.optString("roomId", obj.optString("room_id", "")),
+                    expectedUser = s.optString("expectedUser", ""),
+                    resolvedUser = s.optString("resolvedUser", channel)
                 )
             )
         }
