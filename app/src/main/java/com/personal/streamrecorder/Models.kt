@@ -45,7 +45,21 @@ data class StreamQuality(
     val codecs: String = "",
     val headers: Map<String, String> = emptyMap(),
     val titleHint: String = "",
-    val channelHint: String = ""
+    val channelHint: String = "",
+    val domain: String = "",
+    val isLive: Boolean = false,
+    val roomId: String = "",
+    val expectedUser: String = "",
+    val resolvedUser: String = "",
+    val hasVideo: Boolean = true,
+    val hasAudio: Boolean = true,
+    val isPlayingOnPage: Boolean = false,
+    val screenAreaPx: Long = 0L,
+    val durationHintSec: Double = -1.0,
+    val score: Int = 0,
+    val validationReason: String = "",
+    val mediaSequenceDelta: Long = 0L,
+    val newSegmentsCount: Int = 0
 ) {
     val displayQuality: String
         get() {
@@ -64,15 +78,58 @@ data class StreamQuality(
         }
 }
 
+data class DiscardedCandidate(
+    val baseKey: String,
+    val url: String,
+    val domain: String,
+    val reason: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class ProbeResult(
+    val available: Boolean,
+    val ok: Boolean,
+    val durationSec: Double = 0.0,
+    val hasVideo: Boolean = false,
+    val hasAudio: Boolean = false,
+    val videoCodec: String = "",
+    val audioCodec: String = "",
+    val reason: String = ""
+)
+
+data class TikTokResolveResult(
+    val ok: Boolean,
+    val inputUrl: String,
+    val expectedUser: String = "",
+    val resolvedUser: String = "",
+    val title: String = "",
+    val isLive: Boolean = false,
+    val roomId: String = "",
+    val m3u8Url: String = "",
+    val qualityLabel: String = "",
+    val resolution: String = "",
+    val bitrateKbps: Int = 0,
+    val headers: Map<String, String> = emptyMap(),
+    val rejectReason: String = "",
+    val steps: List<String> = emptyList()
+)
+
 data class RecordingUiState(
     val isRecording: Boolean = false,
     val isPaused: Boolean = false,
     val isRemuxing: Boolean = false,
+    val isCorrupted: Boolean = false,
+    val corruptedReason: String = "",
     val statusText: String = "Inactivo",
     val channelName: String = "",
     val qualityLabel: String = "",
     val activeEngine: String = "",
     val outputFileName: String = "",
+    val expectedUser: String = "",
+    val resolvedUser: String = "",
+    val roomId: String = "",
+    val streamTitle: String = "",
+    val thumbnailPath: String = "",
     val bytesDownloaded: Long = 0L,
     val speedBytesPerSec: Long = 0L,
     val elapsedSeconds: Long = 0L,
@@ -101,7 +158,10 @@ data class RecordingHistoryItem(
     val durationSec: Long,
     val engine: String,
     val timestamp: Long,
-    val isFallbackRaw: Boolean = false
+    val isFallbackRaw: Boolean = false,
+    val isCorrupted: Boolean = false,
+    val corruptedReason: String = "",
+    val thumbnailPath: String = ""
 )
 
 data class AppSettings(
@@ -113,6 +173,7 @@ data class AppSettings(
 
 data class ToolAvailability(
     val ffmpeg: Boolean = false,
+    val ffprobe: Boolean = false,
     val nM3u8dlRe: Boolean = false,
     val ytDlp: Boolean = false,
     val streamlink: Boolean = false,
