@@ -79,16 +79,10 @@ class RecordingService : Service() {
             if (!req.stream.isLive || exp.isBlank() || exp != res) {
                 val err = "Ese usuario no está en vivo o TikTok redirigió a otro live"
                 _state.value = RecordingUiState(
-                    statusText = "Abortado",
-                    lastError = err,
-                    expectedUser = exp,
-                    resolvedUser = res,
-                    roomId = req.stream.roomId,
-                    streamTitle = req.stream.titleHint,
-                    logs = listOf(
-                        "[1/5] Entrada: $pageUrl",
-                        "[2/5] ABORTADO: $err (esperado=@$exp, resuelto=@$res, is_live=${req.stream.isLive})"
-                    )
+                    statusText = "Abortado", lastError = err,
+                    expectedUser = exp, resolvedUser = res,
+                    roomId = req.stream.roomId, streamTitle = req.stream.titleHint,
+                    logs = listOf("[1/5] Entrada: $pageUrl", "[2/5] ABORTADO: $err")
                 )
                 stopSelf()
                 return
@@ -102,14 +96,13 @@ class RecordingService : Service() {
             req.stream.channelHint.ifBlank { StorageHelper.inferChannelFromUrl(pageUrl) }
         }
         val baseName = StorageHelper.buildBaseFileName(channel, req.stream.label)
-        // Siempre grabar primero a .ts (o .flv), nunca directo a .mp4
         val rawExt = if (req.stream.format == StreamFormat.FLV) "flv" else "ts"
         val targetDisplay = if (req.remuxToMp4) "$baseName.mp4" else "$baseName.$rawExt"
 
         val initLogs = mutableListOf(
             "[1/5] Entrada: $pageUrl",
             "[2/5] Datos: esperado=@${req.stream.expectedUser.ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.ifBlank { channel }} room_id=${req.stream.roomId.ifBlank { "-" }} título='${req.stream.titleHint}' is_live=${req.stream.isLive}",
-            "[3/5] Motor=${currentEngine.label} → URL=${req.stream.url}"
+            "[3/5] Modo=${req.startMode.logValue} • Motor=${currentEngine.label} → URL=${req.stream.url}"
         )
 
         _state.value = RecordingUiState(
@@ -118,6 +111,7 @@ class RecordingService : Service() {
             channelName = channel,
             qualityLabel = req.stream.displayQuality,
             activeEngine = currentEngine.label,
+            startModeLabel = req.startMode.label,
             outputFileName = targetDisplay,
             expectedUser = req.stream.expectedUser,
             resolvedUser = req.stream.resolvedUser.ifBlank { channel },
@@ -139,23 +133,15 @@ class RecordingService : Service() {
             var lastStderrLine = ""
 
             try {
-                _state.update { it.copy(statusText = "Grabando (${currentEngine.label})") }
+                _state.update { it.copy(statusText = "Grabando (${currentEngine.label} • ${req.startMode.logValue})") }
                 updateNotification()
 
                 when (currentEngine) {
-                    RecordEngine.N_M3U8DL_RE -> {
-                        val cmd = BinaryTools.buildNm3u8dlReCommand(this@RecordingService, req.stream, tempDir, baseName, req.maxRetries)
-                        appendLog("[N_M3U8DL CMD] ${BinaryTools.formatCommandForLog(cmd)}")
-                        val res = runExternalProcess(cmd, tempDir, baseName, startedMs, tag = "N_M3U8DL")
-                        recordedFile = res.file ?: tempRaw
-                        appendLog("[N_M3U8DL] exitCode=${res.exitCode} size=${StorageHelper.formatBytes(recordedFile.length())}")
-                        lastStderrLine = res.lastLine
-                    }
                     RecordEngine.FFMPEG -> {
                         var attempt = 0
                         while (!isCancelled.get() && attempt < req.maxRetries) {
                             attempt++
-                            val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw)
+                            val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw, req.startMode)
                             if (attempt == 1) {
                                 appendLog("[FFMPEG CMD] ${BinaryTools.formatCommandForLog(cmd)}")
                             } else {
@@ -169,7 +155,7 @@ class RecordingService : Service() {
                             }
                             updateNotification()
 
-                            val res = runExternalProcess(cmd, tempDir, baseName, startedMs, directFile = tempRaw, tag = "FFMPEG")
+                            val res = runExternalProcess(cmd, tempRaw, startedMs, tag = "FFMPEG")
                             lastFfmpegExit = res.exitCode
                             lastStderrLine = res.lastLine
                             val sizeNow = if (tempRaw.exists()) tempRaw.length() else 0L
@@ -182,12 +168,12 @@ class RecordingService : Service() {
                             updateNotification()
 
                             if (sizeNow > 1024L) {
-                                appendLog("[FFMPEG] Se cortó con ${StorageHelper.formatBytes(sizeNow)} ya grabados; conservando .$rawExt para remux")
+                                appendLog("[FFMPEG] Se cortó con ${StorageHelper.formatBytes(sizeNow)} guardados; conservando .$rawExt")
                                 break
                             }
                             if (attempt < req.maxRetries) {
                                 val waitMs = (1500L * attempt).coerceAtMost(8000L)
-                                appendLog("[FFMPEG] Error o 0 B (code=${res.exitCode}). Esperando ${waitMs / 1000}s antes de reintento ${attempt + 1}/${req.maxRetries}")
+                                appendLog("[FFMPEG] Error o 0 B (code=${res.exitCode}). Esperando ${waitMs / 1000}s...")
                                 var slept = 0L
                                 while (slept < waitMs && !isCancelled.get()) {
                                     delay(250L)
@@ -208,9 +194,11 @@ class RecordingService : Service() {
                         recordedFile = File(res.second).takeIf { it.exists() } ?: tempRaw
                     }
                     else -> {
-                        appendLog("[OKHTTP] Grabando en .$rawExt (reintentos máx=${req.maxRetries})")
                         val native = NativeRecorder(
-                            maxRetries = req.maxRetries, isPaused = isPaused, isCancelled = isCancelled,
+                            maxRetries = req.maxRetries,
+                            startMode = req.startMode,
+                            isPaused = isPaused,
+                            isCancelled = isCancelled,
                             onProgress = { b, sp, el, sg, rt ->
                                 _state.update { it.copy(bytesDownloaded = b, speedBytesPerSec = sp, elapsedSeconds = el, segmentsCount = sg, retriesCount = rt) }
                                 updateNotification()
@@ -238,7 +226,6 @@ class RecordingService : Service() {
                 var isCorrupted = false
                 var corruptedReason = ""
 
-                // Remuxear a .mp4 recién al detener (nunca renombrar .ts a .mp4)
                 if (req.remuxToMp4 && !recordedFile.name.endsWith(".mp4", true)) {
                     _state.update { it.copy(isRemuxing = true, statusText = "Remuxeando .$rawExt → .mp4...") }
                     updateNotification()
@@ -261,7 +248,7 @@ class RecordingService : Service() {
                 }
 
                 val probe = BinaryTools.verifyWithFfprobe(this@RecordingService, finalToSave) { appendLog("[5/5] $it") }
-                if (probe.available && !probe.ok) {
+                if (!probe.available || !probe.ok) {
                     isCorrupted = true
                     corruptedReason = if (corruptedReason.isBlank()) probe.reason else "$corruptedReason | ${probe.reason}"
                     appendLog("[5/5] Marcada como DAÑADA: $corruptedReason")
@@ -292,11 +279,7 @@ class RecordingService : Service() {
                         outputFileName = finalName, bytesDownloaded = finalSize,
                         elapsedSeconds = durationSec, speedBytesPerSec = 0L,
                         lastSavedUri = savedUri, thumbnailPath = thumbPath,
-                        statusText = when {
-                            isCorrupted -> "Dañada: $corruptedReason"
-                            isFallbackRaw -> "Guardado original ($finalName)"
-                            else -> "Guardado y verificado ($finalName)"
-                        }
+                        statusText = if (isCorrupted) "Dañada: $corruptedReason" else "Guardado y verificado ($finalName)"
                     )
                 }
             } catch (e: Exception) {
@@ -317,14 +300,12 @@ class RecordingService : Service() {
             }
         }
     }
-        private data class ProcessOutcome(val file: File?, val exitCode: Int, val lastLine: String)
+        private data class ProcessOutcome(val exitCode: Int, val lastLine: String)
 
     private fun runExternalProcess(
         cmd: List<String>,
-        saveDir: File,
-        baseName: String,
+        directFile: File,
         startedMs: Long,
-        directFile: File? = null,
         tag: String = "PROC"
     ): ProcessOutcome {
         var lastLine = ""
@@ -333,7 +314,7 @@ class RecordingService : Service() {
         } catch (e: Exception) {
             val msg = "No se pudo iniciar proceso: ${e.message}"
             appendLog("[$tag] $msg")
-            return ProcessOutcome(directFile, -1, msg)
+            return ProcessOutcome(-1, msg)
         }
         activeProcess = proc
 
@@ -341,8 +322,7 @@ class RecordingService : Service() {
             var lastBytes = 0L
             var lastTime = System.currentTimeMillis()
             while (!isCancelled.get() && proc.isAlive) {
-                val f = directFile ?: saveDir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith(baseName) }
-                val bytes = f?.length() ?: 0L
+                val bytes = if (directFile.exists()) directFile.length() else 0L
                 val now = System.currentTimeMillis()
                 val dt = ((now - lastTime) / 1000.0).coerceAtLeast(0.5)
                 val speed = ((bytes - lastBytes).coerceAtLeast(0L) / dt).toLong()
@@ -386,11 +366,7 @@ class RecordingService : Service() {
             -2
         }
         monitor.cancel()
-
-        val outFile = directFile ?: saveDir.listFiles()
-            ?.filter { it.isFile && it.name.startsWith(baseName) }
-            ?.maxByOrNull { it.length() }
-        return ProcessOutcome(outFile, exitCode, lastLine)
+        return ProcessOutcome(exitCode, lastLine)
     }
 
     private fun pyListener() = object : PythonProgressListener {
@@ -403,17 +379,12 @@ class RecordingService : Service() {
 
     private fun resolveEngine(requested: RecordEngine, stream: StreamQuality): RecordEngine {
         return when (requested) {
-            RecordEngine.N_M3U8DL_RE -> if (BinaryTools.isNm3u8dlReAvailable(this)) requested else {
-                appendLog("Aviso: N_m3u8DL-RE no empaquetado; usando respaldo")
-                if (BinaryTools.isFfmpegAvailable(this)) RecordEngine.FFMPEG else RecordEngine.NATIVE_OKHTTP
-            }
             RecordEngine.FFMPEG -> if (BinaryTools.isFfmpegAvailable(this)) requested else {
-                appendLog("Aviso: FFmpeg no empaquetado; usando OkHttp Nativo")
+                appendLog("Aviso: FFmpeg no disponible; usando OkHttp Nativo")
                 RecordEngine.NATIVE_OKHTTP
             }
             RecordEngine.AUTO -> when {
-                (stream.format == StreamFormat.HLS || stream.format == StreamFormat.DASH) && BinaryTools.isNm3u8dlReAvailable(this) -> RecordEngine.N_M3U8DL_RE
-                BinaryTools.isFfmpegAvailable(this) -> RecordEngine.FFMPEG
+                stream.format == StreamFormat.FLV && BinaryTools.isFfmpegAvailable(this) -> RecordEngine.FFMPEG
                 stream.source == StreamSource.STREAMLINK -> RecordEngine.STREAMLINK
                 else -> RecordEngine.NATIVE_OKHTTP
             }
@@ -501,7 +472,13 @@ class RecordingService : Service() {
         releaseLocks(); recordJob?.cancel(); serviceScope.cancel(); super.onDestroy()
     }
 
-    data class StartRequest(val stream: StreamQuality, val engine: RecordEngine, val remuxToMp4: Boolean, val maxRetries: Int)
+    data class StartRequest(
+        val stream: StreamQuality,
+        val engine: RecordEngine,
+        val startMode: StartMode,
+        val remuxToMp4: Boolean,
+        val maxRetries: Int
+    )
 
     companion object {
         private const val CHANNEL_ID = "stream_recorder_channel"
