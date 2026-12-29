@@ -30,7 +30,7 @@ object PythonBridge {
         }
     }
 
-                TikTokResolveResult(
+                            TikTokResolveResult(
                 ok = o.optBoolean("ok", false),
                 inputUrl = o.optString("inputUrl", url),
                 expectedUser = o.optString("expectedUser", ""),
@@ -57,8 +57,7 @@ object PythonBridge {
                 rawResponse = t.message.orEmpty(),
                 steps = listOf("UNVERIFIED (excepción yt-dlp): ${t.message}")
             )
-         }
-      }
+}
 
     suspend fun extractWithYtDlp(
         context: Context,
