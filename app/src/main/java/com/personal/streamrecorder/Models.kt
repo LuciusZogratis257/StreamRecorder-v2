@@ -124,6 +124,8 @@ data class TikTokResolveResult(
     val bitrateKbps: Int = 0,
     val headers: Map<String, String> = emptyMap(),
     val rejectReason: String = "",
+    val status: String = "UNVERIFIED", // VERIFIED | UNVERIFIED | OFFLINE | REDIRECT_MISMATCH
+    val rawResponse: String = "",
     val steps: List<String> = emptyList()
 )
 
