@@ -7,6 +7,11 @@ enum class StreamFormat(val ext: String) {
     HTTP("ts")
 }
 
+enum class StartMode(val label: String, val logValue: String) {
+    FROM_START("Desde el inicio del live", "inicio"),
+    LIVE_NOW("Desde ahora (en vivo)", "en vivo")
+}
+
 enum class ExtractEngine(val label: String) {
     AUTO("Auto (WebView→SL→yt-dlp)"),
     WEBVIEW("WebView"),
@@ -16,7 +21,6 @@ enum class ExtractEngine(val label: String) {
 
 enum class RecordEngine(val label: String) {
     AUTO("Auto"),
-    N_M3U8DL_RE("N_m3u8DL-RE"),
     FFMPEG("FFmpeg"),
     NATIVE_OKHTTP("OkHttp Nativo"),
     STREAMLINK("Streamlink"),
@@ -86,6 +90,13 @@ data class DiscardedCandidate(
     val timestamp: Long = System.currentTimeMillis()
 )
 
+data class FfprobeCheckResult(
+    val ok: Boolean,
+    val versionLine: String = "",
+    val errorDetail: String = "",
+    val path: String = ""
+)
+
 data class ProbeResult(
     val available: Boolean,
     val ok: Boolean,
@@ -94,6 +105,8 @@ data class ProbeResult(
     val hasAudio: Boolean = false,
     val videoCodec: String = "",
     val audioCodec: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
     val reason: String = ""
 )
 
@@ -124,6 +137,7 @@ data class RecordingUiState(
     val channelName: String = "",
     val qualityLabel: String = "",
     val activeEngine: String = "",
+    val startModeLabel: String = "",
     val outputFileName: String = "",
     val expectedUser: String = "",
     val resolvedUser: String = "",
@@ -167,6 +181,7 @@ data class RecordingHistoryItem(
 data class AppSettings(
     val defaultExtractEngine: ExtractEngine = ExtractEngine.AUTO,
     val defaultRecordEngine: RecordEngine = RecordEngine.AUTO,
+    val defaultStartMode: StartMode = StartMode.LIVE_NOW,
     val remuxToMp4: Boolean = true,
     val maxRetries: Int = 10
 )
@@ -174,7 +189,8 @@ data class AppSettings(
 data class ToolAvailability(
     val ffmpeg: Boolean = false,
     val ffprobe: Boolean = false,
-    val nM3u8dlRe: Boolean = false,
+    val ffprobeVersion: String = "",
+    val ffprobeError: String = "",
     val ytDlp: Boolean = false,
     val streamlink: Boolean = false,
     val ytDlpVersion: String = "",
