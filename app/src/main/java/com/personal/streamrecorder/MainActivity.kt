@@ -100,14 +100,16 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private val AppDarkColors = darkColorScheme(
     primary = ComposeColor(0xFF4F8CFF),
-        secondary = ComposeColor(0xFFE53935),
+    secondary = ComposeColor(0xFFE53935),
     background = ComposeColor(0xFF0F1115),
     surface = ComposeColor(0xFF1A1D24),
     surfaceVariant = ComposeColor(0xFF242833),
@@ -166,8 +168,7 @@ class MainActivity : ComponentActivity() {
         if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
     }
 }
-
-        @OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StreamRecorderMainScreen(
     incomingUrl: String,
@@ -187,6 +188,7 @@ fun StreamRecorderMainScreen(
     var settings by remember { mutableStateOf(StorageHelper.loadSettings(context)) }
     var selectedExtractEngine by remember { mutableStateOf(settings.defaultExtractEngine) }
     var selectedRecordEngine by remember { mutableStateOf(settings.defaultRecordEngine) }
+    var selectedStartMode by remember { mutableStateOf(settings.defaultStartMode) }
 
     val validatedLive = remember { mutableStateOf<StreamQuality?>(null) }
     val validatedVariants = remember { mutableStateListOf<StreamQuality>() }
@@ -207,13 +209,15 @@ fun StreamRecorderMainScreen(
 
     LaunchedEffect(Unit) {
         val ff = BinaryTools.isFfmpegAvailable(context)
-        val fp = BinaryTools.isFfprobeAvailable(context)
-        val re = BinaryTools.isNm3u8dlReAvailable(context)
+        val fpCheck = withContext(Dispatchers.IO) {
+            BinaryTools.testFfprobeVersion(context, force = true)
+        }
         val (ytVer, slVer) = PythonBridge.getVersions(context)
         tools = ToolAvailability(
             ffmpeg = ff,
-            ffprobe = fp,
-            nM3u8dlRe = re,
+            ffprobe = fpCheck.ok,
+            ffprobeVersion = fpCheck.versionLine,
+            ffprobeError = fpCheck.errorDetail,
             ytDlp = ytVer.isNotBlank(),
             streamlink = slVer.isNotBlank(),
             ytDlpVersion = ytVer,
@@ -561,7 +565,7 @@ fun StreamRecorderMainScreen(
                     }
                 }
             }
-                            when (selectedTab) {
+                        when (selectedTab) {
                 1 -> RecordingTab(
                     state = recState,
                     tools = tools,
@@ -584,6 +588,7 @@ fun StreamRecorderMainScreen(
                         settings = updated
                         selectedExtractEngine = updated.defaultExtractEngine
                         selectedRecordEngine = updated.defaultRecordEngine
+                        selectedStartMode = updated.defaultStartMode
                         StorageHelper.saveSettings(context, updated)
                     }
                 )
@@ -607,16 +612,8 @@ fun StreamRecorderMainScreen(
                 Spacer(Modifier.height(8.dp))
 
                 Text("Motor de grabación:", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        RecordEngine.AUTO,
-                        RecordEngine.N_M3U8DL_RE,
-                        RecordEngine.FFMPEG,
-                        RecordEngine.NATIVE_OKHTTP
-                    ).forEach { eng ->
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(RecordEngine.AUTO, RecordEngine.NATIVE_OKHTTP, RecordEngine.FFMPEG).forEach { eng ->
                         FilterChip(
                             selected = selectedRecordEngine == eng,
                             onClick = { selectedRecordEngine = eng },
@@ -634,6 +631,17 @@ fun StreamRecorderMainScreen(
                     }
                 }
 
+                Text("Inicio de grabación:", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StartMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = selectedStartMode == m,
+                            onClick = { selectedStartMode = m },
+                            label = { Text(m.label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(8.dp))
 
                 tikTokInfo?.let { tt ->
@@ -647,24 +655,10 @@ fun StreamRecorderMainScreen(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                if (tt.ok) "TikTok verificado" else "TikTok bloqueado",
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                "Esperado: @${tt.expectedUser} • Resuelto: @${tt.resolvedUser.ifBlank { "?" }}",
-                                fontSize = 11.sp
-                            )
-                            Text(
-                                "Título: ${tt.title.ifBlank { "-" }}",
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "room_id: ${tt.roomId.ifBlank { "-" }} • is_live=${tt.isLive} • Calidad: ${tt.qualityLabel.ifBlank { "-" }}",
-                                fontSize = 11.sp
-                            )
+                            Text(if (tt.ok) "TikTok verificado" else "TikTok bloqueado", fontWeight = FontWeight.Bold)
+                            Text("Esperado: @${tt.expectedUser} • Resuelto: @${tt.resolvedUser.ifBlank { "?" }}", fontSize = 11.sp)
+                            Text("Título: ${tt.title.ifBlank { "-" }}", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("room_id: ${tt.roomId.ifBlank { "-" }} • is_live=${tt.isLive} • Calidad: ${tt.qualityLabel.ifBlank { "-" }}", fontSize = 11.sp)
                             if (!tt.ok) {
                                 Text(
                                     tt.rejectReason.ifBlank { "Ese usuario no está en vivo o TikTok redirigió a otro live" },
@@ -697,6 +691,7 @@ fun StreamRecorderMainScreen(
                                     RecordingService.StartRequest(
                                         stream = mainLive,
                                         engine = selectedRecordEngine,
+                                        startMode = selectedStartMode,
                                         remuxToMp4 = settings.remuxToMp4,
                                         maxRetries = settings.maxRetries
                                     )
@@ -711,22 +706,10 @@ fun StreamRecorderMainScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "Live detectado — ${mainLive.displayQuality}",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                                Text(
-                                    "${mainLive.domain} • ${mainLive.format.name} • score=${mainLive.score}",
-                                    fontSize = 11.sp,
-                                    color = ComposeColor(0xFF81C784)
-                                )
+                                Text("Live detectado — ${mainLive.displayQuality}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text("${mainLive.domain} • ${mainLive.format.name} • score=${mainLive.score}", fontSize = 11.sp, color = ComposeColor(0xFF81C784))
                                 if (mainLive.validationReason.isNotBlank()) {
-                                    Text(
-                                        mainLive.validationReason,
-                                        fontSize = 10.sp,
-                                        color = ComposeColor(0xFFB0B8C8)
-                                    )
+                                    Text(mainLive.validationReason, fontSize = 10.sp, color = ComposeColor(0xFFB0B8C8))
                                 }
                             }
                             Icon(Icons.Default.FiberManualRecord, null, tint = ComposeColor(0xFFE53935))
@@ -751,19 +734,10 @@ fun StreamRecorderMainScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(discardedCandidates) { d ->
-                            Text(
-                                "[${d.domain}] ${d.reason}",
-                                fontSize = 10.sp,
-                                color = ComposeColor(0xFF9AA4B2)
-                            )
+                            Text("[${d.domain}] ${d.reason}", fontSize = 10.sp, color = ComposeColor(0xFF9AA4B2))
                         }
                         items(detectorLogs.take(15)) { l ->
-                            Text(
-                                l,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = ComposeColor(0xFF7D8798)
-                            )
+                            Text(l, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = ComposeColor(0xFF7D8798))
                         }
                     }
                 }
@@ -772,7 +746,7 @@ fun StreamRecorderMainScreen(
         }
     }
 }
-        @SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled")
 private fun createConfiguredWebView(
     ctx: android.content.Context,
     onPageChanged: (String, String) -> Unit,
@@ -822,16 +796,12 @@ private fun createConfiguredWebView(
 
     wv.webViewClient = object : WebViewClient() {
         override fun onPageFinished(view: WebView?, url: String?) {
-            if (!url.isNullOrBlank()) {
-                onPageChanged(url, view?.title.orEmpty())
-            }
+            if (!url.isNullOrBlank()) onPageChanged(url, view?.title.orEmpty())
             view?.evaluateJavascript(StreamSniffer.INJECTED_SNIFFER_JS, null)
         }
 
         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-            if (!url.isNullOrBlank()) {
-                onPageChanged(url, view?.title.orEmpty())
-            }
+            if (!url.isNullOrBlank()) onPageChanged(url, view?.title.orEmpty())
             view?.evaluateJavascript(StreamSniffer.INJECTED_SNIFFER_JS, null)
         }
 
@@ -882,9 +852,6 @@ private fun RecordingTab(
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ToolBadge("FFmpeg", tools.ffmpeg)
             ToolBadge("ffprobe", tools.ffprobe)
-            ToolBadge("N_m3u8DL", tools.nM3u8dlRe)
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ToolBadge("yt-dlp", tools.ytDlp)
             ToolBadge("Streamlink", tools.streamlink)
         }
@@ -916,7 +883,10 @@ private fun RecordingTab(
                     Text(state.outputFileName, fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
                 }
                 if (state.activeEngine.isNotBlank()) {
-                    Text("Motor: ${state.activeEngine} • Calidad: ${state.qualityLabel}", fontSize = 12.sp)
+                    Text(
+                        "Motor: ${state.activeEngine} • ${state.startModeLabel.ifBlank { "-" }} • Calidad: ${state.qualityLabel}",
+                        fontSize = 11.sp
+                    )
                 }
 
                 Spacer(Modifier.height(4.dp))
@@ -1131,9 +1101,12 @@ private fun SettingsTab(
                     Spacer(Modifier.width(6.dp))
                     Text("Estado de herramientas", fontWeight = FontWeight.SemiBold)
                 }
-                Text("FFmpeg (libffmpeg.so): ${if (tools.ffmpeg) "Listo" else "No empaquetado (usa MediaMuxer)"}", fontSize = 12.sp)
-                Text("ffprobe (libffprobe.so): ${if (tools.ffprobe) "Listo" else "No empaquetado"}", fontSize = 12.sp)
-                Text("N_m3u8DL-RE: ${if (tools.nM3u8dlRe) "Listo" else "No empaquetado (usa FFmpeg/OkHttp)"}", fontSize = 12.sp)
+                Text("FFmpeg (libffmpeg.so): ${if (tools.ffmpeg) "Listo" else "No disponible"}", fontSize = 12.sp)
+                Text(
+                    "ffprobe: ${if (tools.ffprobe) "Listo (${tools.ffprobeVersion})" else "ERROR: ${tools.ffprobeError}"}",
+                    fontSize = 12.sp,
+                    color = if (tools.ffprobe) ComposeColor(0xFF81C784) else ComposeColor(0xFFFF8A80)
+                )
                 Text("yt-dlp (Chaquopy): ${if (tools.ytDlp) tools.ytDlpVersion else "No disponible"}", fontSize = 12.sp)
                 Text("Streamlink (Chaquopy): ${if (tools.streamlink) tools.streamlinkVersion else "No disponible"}", fontSize = 12.sp)
             }
@@ -1163,6 +1136,17 @@ private fun SettingsTab(
                             selected = settings.defaultExtractEngine == eng,
                             onClick = { onSettingsChange(settings.copy(defaultExtractEngine = eng)) },
                             label = { Text(if (eng == ExtractEngine.AUTO) "Auto" else eng.label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                Text("Inicio de grabación por defecto", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StartMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = settings.defaultStartMode == m,
+                            onClick = { onSettingsChange(settings.copy(defaultStartMode = m)) },
+                            label = { Text(m.label, fontSize = 10.sp) }
                         )
                     }
                 }
@@ -1207,5 +1191,3 @@ private fun shareUri(context: android.content.Context, uriStr: String, name: Str
     } catch (_: Exception) {
     }
 }
-        
-            
