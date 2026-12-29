@@ -770,7 +770,7 @@ fun StreamRecorderMainScreen(
             }
         }
     }
-        }
+}
         @SuppressLint("SetJavaScriptEnabled")
 private fun createConfiguredWebView(
     ctx: android.content.Context,
