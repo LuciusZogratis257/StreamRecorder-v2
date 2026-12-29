@@ -651,33 +651,79 @@ fun StreamRecorderMainScreen(
 
                 Spacer(Modifier.height(8.dp))
 
-                tikTokInfo?.let { tt ->
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (tt.ok) ComposeColor(0xFF1A2E25) else ComposeColor(0xFF3A1E24)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(if (tt.ok) "TikTok verificado" else "TikTok bloqueado", fontWeight = FontWeight.Bold)
+                                tikTokInfo?.let { tt ->
+                    val hasWebViewStream = validatedLive.value != null
+                    val isHardBlock = tt.status == "REDIRECT_MISMATCH" || (tt.status == "OFFLINE" && !hasWebViewStream)
+                    val cardBg = when {
+                        tt.ok -> ComposeColor(0xFF1A2E25)
+                        isHardBlock -> ComposeColor(0xFF3A1E24)
+                        else -> ComposeColor(0xFF3E3214) // aviso amarillo
+                    }
+                    val accent = when {
+                        tt.ok -> ComposeColor(0xFF81C784)
+                        isHardBlock -> ComposeColor(0xFFFF8A80)
+                        else -> ComposeColor(0xFFFFD54F)
+                    }
+                    Card(colors = CardDefaults.cardColors(containerColor = cardBg), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                when {
+                                    tt.ok -> "TikTok verificado"
+                                    tt.status == "REDIRECT_MISMATCH" -> "TikTok redirigió a otro live"
+                                    tt.status == "OFFLINE" && !hasWebViewStream -> "Usuario offline"
+                                    hasWebViewStream -> "Aviso: stream detectado en WebView"
+                                    else -> "No pude verificar el live"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                color = accent
+                            )
                             Text("Esperado: @${tt.expectedUser} • Resuelto: @${tt.resolvedUser.ifBlank { "?" }}", fontSize = 11.sp)
-                            Text("Título: ${tt.title.ifBlank { "-" }}", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("room_id: ${tt.roomId.ifBlank { "-" }} • is_live=${tt.isLive} • Calidad: ${tt.qualityLabel.ifBlank { "-" }}", fontSize = 11.sp)
                             if (!tt.ok) {
-                                Text(
-                                    tt.rejectReason.ifBlank { "Ese usuario no está en vivo o TikTok redirigió a otro live" },
-                                    fontSize = 11.sp,
-                                    color = ComposeColor(0xFFFF8A80),
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                Text(tt.rejectReason.ifBlank { "Respuesta vacía de yt-dlp" }, fontSize = 11.sp, color = accent)
+                            }
+                            if (!tt.ok && tt.status != "REDIRECT_MISMATCH") {
+                                Spacer(Modifier.height(4.dp))
+                                Button(
+                                    onClick = {
+                                        showQualitySheet = false
+                                        val overrideStream = validatedLive.value ?: StreamQuality(
+                                            id = "TT_FORCE_${tt.expectedUser}",
+                                            url = tt.inputUrl,
+                                            pageUrl = tt.inputUrl,
+                                            label = "Best",
+                                            format = StreamFormat.HLS,
+                                            source = StreamSource.YT_DLP,
+                                            headers = StreamSniffer.buildHeaders(tt.inputUrl),
+                                            channelHint = tt.expectedUser,
+                                            expectedUser = tt.expectedUser,
+                                            resolvedUser = tt.resolvedUser,
+                                            isLive = false
+                                        )
+                                        val eng = if (validatedLive.value != null) selectedRecordEngine else RecordEngine.YT_DLP
+                                        RecordingService.start(
+                                            context,
+                                            RecordingService.StartRequest(
+                                                stream = overrideStream,
+                                                engine = eng,
+                                                startMode = selectedStartMode,
+                                                remuxToMp4 = settings.remuxToMp4,
+                                                maxRetries = settings.maxRetries,
+                                                forceAllowUnverified = true
+                                            )
+                                        )
+                                        selectedTab = 1
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFFF9A825), contentColor = ComposeColor.Black),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Grabar de todas formas", fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                }
+                                }
 
                 val mainLive = validatedLive.value
                 if (mainLive == null) {
