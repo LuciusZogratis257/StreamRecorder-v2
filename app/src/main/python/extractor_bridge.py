@@ -204,40 +204,203 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
         best = hls_formats[0]
         w = best.get("width") or 0
         h = best.get("height") or 0
-        fps = int(round(best.get("fps") or 0))
-        res = f"{w}x{h}" if w > 0 and h > 0 else ""
-        label = f"{h}p{fps if fps >= 45 else ''}" if h > 0 else (best.get("format_note") or best.get("format_id") or "Best")
-        out_headers = dict(headers)
-        if best.get("http_headers"):
-            out_headers.update(best["http_headers"])
+def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmpeg_path: str = "") -> str:
+    steps = [f"Entrada TikTok: {url}"]
+    expected = _extract_expected_tiktok_user(url)
+    if not expected:
+        msg = "URL de TikTok sin @usuario (prohibido usar pestaña LIVE o recomendados)"
+        steps.append(f"ABORTADO: {msg}")
+        return json.dumps({
+            "ok": False, "inputUrl": url, "status": "OFFLINE",
+            "rejectReason": msg, "rawResponse": url, "steps": steps,
+        })
 
-        steps.append(f"OK: m3u8 seleccionado {label} ({res or '?'}) room_id={room_id}")
+    steps.append(f"Usuario esperado: @{expected}")
+    import yt_dlp
+    base_headers = json.loads(headers_json) if headers_json else {}
+    base_headers.setdefault("Referer", "https://www.tiktok.com/")
+    base_headers.setdefault("Origin", "https://www.tiktok.com")
+
+    # 2 intentos: el segundo fuerza explícitamente cookies/UA del WebView
+    last_raw = ""
+    last_err = ""
+    info = None
+    for attempt in (1, 2):
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+            "extract_flat": False,
+            "no_color": True,
+            "socket_timeout": 20,
+            "retries": 2,
+            "http_headers": dict(base_headers),
+        }
+        if cookie_file and os.path.exists(cookie_file):
+            opts["cookiefile"] = cookie_file
+        if ffmpeg_path and os.path.exists(ffmpeg_path):
+            opts["ffmpeg_location"] = ffmpeg_path
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info:
+                steps.append(f"yt-dlp intento {attempt}: respuesta obtenida")
+                break
+            last_raw = "extract_info devolvió None/vacío"
+            steps.append(f"yt-dlp intento {attempt}: vacío")
+        except Exception as e:
+            last_err = str(e)
+            last_raw = last_err[:1000]
+            steps.append(f"yt-dlp intento {attempt} error: {last_err[:300]}")
+            if attempt == 1:
+                time.sleep(1.2)
+
+    if not info:
+        err_low = last_err.lower()
+        clearly_offline = any(k in err_low for k in (
+            "is not currently live", "not currently live", "room has ended",
+            "user is offline", "is offline", "live has ended",
+        ))
+        status = "OFFLINE" if clearly_offline else "UNVERIFIED"
+        reason = (
+            "TikTok indicó que este usuario está offline"
+            if clearly_offline
+            else "No pude verificar con yt-dlp (respuesta vacía o error). Puedes grabar desde el WebView."
+        )
+        steps.append(f"{status}: {reason} | raw={last_raw[:300]}")
         return json.dumps({
-            "ok": True,
-            "inputUrl": url,
-            "expectedUser": expected,
-            "resolvedUser": resolved_user,
-            "title": title,
-            "isLive": True,
-            "roomId": room_id,
-            "m3u8Url": best["url"],
-            "qualityLabel": label,
-            "resolution": res,
-            "bitrateKbps": int(best.get("tbr") or 0),
-            "headers": out_headers,
-            "steps": steps,
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "status": status, "rejectReason": reason,
+            "rawResponse": last_raw, "steps": steps,
         })
-    except Exception as e:
-        msg = "Ese usuario no está en vivo o TikTok redirigió a otro live"
-        steps.append(f"ABORTADO (error yt-dlp): {e}")
+
+    if "entries" in info and info["entries"]:
+        last_raw = json.dumps({"entries_count": len(info["entries"]), "webpage_url": info.get("webpage_url")})
+        msg = "TikTok devolvió una lista/recomendados en vez de un live directo"
+        steps.append(f"REDIRECT_MISMATCH: {msg} | raw={last_raw}")
         return json.dumps({
-            "ok": False,
-            "inputUrl": url,
-            "expectedUser": expected,
-            "rejectReason": msg,
-            "steps": steps,
-            "trace": traceback.format_exc()[-400:],
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "status": "REDIRECT_MISMATCH", "rejectReason": msg,
+            "rawResponse": last_raw, "steps": steps,
         })
+
+    formats = info.get("formats") or []
+    webpage_url = str(info.get("webpage_url") or "")
+    redirected_user = _extract_expected_tiktok_user(webpage_url)
+    candidates_raw = [
+        redirected_user,
+        info.get("uploader_id") or "",
+        info.get("uploader") or "",
+        info.get("channel") or "",
+        info.get("channel_id") or "",
+    ]
+    norm_candidates = [_norm_user(c) for c in candidates_raw if _norm_user(c)]
+    resolved_user = redirected_user or _norm_user(
+        info.get("uploader") or info.get("uploader_id") or info.get("channel") or ""
+    )
+    raw_is_live = info.get("is_live")
+    live_status = str(info.get("live_status") or "").lower()
+    is_live = bool(raw_is_live is True or live_status == "is_live")
+    title = str(info.get("title") or "").strip()
+    room_id = _extract_room_id(info, webpage_url)
+
+    raw_snapshot = json.dumps({
+        "webpage_url": webpage_url,
+        "uploader": info.get("uploader"),
+        "uploader_id": info.get("uploader_id"),
+        "channel": info.get("channel"),
+        "is_live": raw_is_live,
+        "live_status": live_status,
+        "room_id": room_id,
+        "title": title,
+        "formats_count": len(formats),
+    }, ensure_ascii=False)[:1000]
+
+    steps.append(f"yt-dlp → @{resolved_user or '?'} is_live={is_live} status='{live_status}' room_id={room_id or '-'} formats={len(formats)}")
+
+    # Datos vacíos = NO pude verificar (NO bloquear como si estuviera offline)
+    if not resolved_user and not room_id and live_status not in ("not_live", "was_live", "is_upcoming"):
+        msg = "No pude verificar (TikTok devolvió datos vacíos: @?, room_id -)"
+        steps.append(f"UNVERIFIED: {msg} | raw={raw_snapshot}")
+        return json.dumps({
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "resolvedUser": "", "title": title, "isLive": False, "roomId": "",
+            "status": "UNVERIFIED", "rejectReason": msg,
+            "rawResponse": raw_snapshot, "steps": steps,
+        })
+
+    # Redirección clara a otro usuario distinto
+    if resolved_user and ((redirected_user and redirected_user != expected) or (expected not in norm_candidates)):
+        msg = f"TikTok redirigió a otro live (@{resolved_user} ≠ @{expected})"
+        steps.append(f"REDIRECT_MISMATCH: {msg} | raw={raw_snapshot}")
+        return json.dumps({
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "resolvedUser": resolved_user, "title": title, "isLive": is_live, "roomId": room_id,
+            "status": "REDIRECT_MISMATCH", "rejectReason": msg,
+            "rawResponse": raw_snapshot, "steps": steps,
+        })
+
+    # Respuesta explícita de offline
+    if not is_live:
+        clearly_offline = live_status in ("not_live", "was_live", "is_upcoming") or raw_is_live is False
+        st = "OFFLINE" if (clearly_offline and resolved_user) else "UNVERIFIED"
+        msg = (
+            "TikTok confirmó que este usuario está offline"
+            if st == "OFFLINE"
+            else "No pude verificar si está en vivo"
+        )
+        steps.append(f"{st}: {msg} | raw={raw_snapshot}")
+        return json.dumps({
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "resolvedUser": resolved_user, "title": title, "isLive": False, "roomId": room_id,
+            "status": st, "rejectReason": msg,
+            "rawResponse": raw_snapshot, "steps": steps,
+        })
+
+    playable = [
+        f for f in formats
+        if f.get("url") and (
+            ".m3u8" in str(f.get("url")).lower()
+            or "m3u8" in str(f.get("protocol") or "").lower()
+            or ".flv" in str(f.get("url")).lower()
+            or str(f.get("ext") or "").lower() == "flv"
+        )
+    ]
+    if not playable:
+        msg = "Live confirmado, pero yt-dlp no devolvió .m3u8 ni .flv (usa WebView)"
+        steps.append(f"UNVERIFIED: {msg} | raw={raw_snapshot}")
+        return json.dumps({
+            "ok": False, "inputUrl": url, "expectedUser": expected,
+            "resolvedUser": resolved_user, "title": title, "isLive": True, "roomId": room_id,
+            "status": "UNVERIFIED", "rejectReason": msg,
+            "rawResponse": raw_snapshot, "steps": steps,
+        })
+
+    playable.sort(key=lambda f: (
+        1 if ".m3u8" in str(f.get("url")).lower() else 0,
+        f.get("height") or 0,
+        f.get("fps") or 0,
+        f.get("tbr") or 0,
+    ), reverse=True)
+    best = playable[0]
+    w, h = best.get("width") or 0, best.get("height") or 0
+    fps = int(round(best.get("fps") or 0))
+    label = f"{h}p{fps if fps >= 45 else ''}" if h > 0 else (best.get("format_note") or best.get("format_id") or "Best")
+    out_headers = dict(base_headers)
+    if best.get("http_headers"):
+        out_headers.update(best["http_headers"])
+
+    steps.append(f"VERIFIED: {label} room_id={room_id}")
+    return json.dumps({
+        "ok": True, "inputUrl": url, "expectedUser": expected,
+        "resolvedUser": resolved_user, "title": title, "isLive": True,
+        "roomId": room_id, "m3u8Url": best["url"], "qualityLabel": label,
+        "resolution": f"{w}x{h}" if w > 0 and h > 0 else "",
+        "bitrateKbps": int(best.get("tbr") or 0), "headers": out_headers,
+        "status": "VERIFIED", "rawResponse": "", "steps": steps,
+    })
 
 
 def extract_with_ytdlp(url: str, headers_json: str, cookie_file: str = "", ffmpeg_path: str = "") -> str:
