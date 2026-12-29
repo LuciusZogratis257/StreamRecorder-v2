@@ -9,29 +9,69 @@ import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 object BinaryTools {
+    @Volatile
+    var cachedFfprobeCheck: FfprobeCheckResult? = null
+        private set
+
     fun ffmpegFile(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
 
     fun ffprobeFile(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libffprobe.so")
 
-    fun nM3u8dlReFile(context: Context): File =
-        File(context.applicationInfo.nativeLibraryDir, "libn_m3u8dl_re.so")
-
     fun isFfmpegAvailable(context: Context): Boolean {
         val f = ffmpegFile(context)
         return f.exists() && f.length() > 1024L && f.canExecute()
     }
 
-    fun isFfprobeAvailable(context: Context): Boolean {
+    fun testFfprobeVersion(context: Context, force: Boolean = false): FfprobeCheckResult {
+        if (!force) cachedFfprobeCheck?.let { return it }
         val f = ffprobeFile(context)
-        return f.exists() && f.length() > 1024L && f.canExecute()
+        if (!f.exists()) {
+            return FfprobeCheckResult(
+                ok = false,
+                errorDetail = "No existe ${f.absolutePath} en nativeLibraryDir",
+                path = f.absolutePath
+            ).also { cachedFfprobeCheck = it }
+        }
+        if (!f.canExecute()) {
+            return FfprobeCheckResult(
+                ok = false,
+                errorDetail = "Sin permiso de ejecución en ${f.absolutePath} (size=${f.length()})",
+                path = f.absolutePath
+            ).also { cachedFfprobeCheck = it }
+        }
+        return try {
+            val proc = ProcessBuilder(f.absolutePath, "-version")
+                .redirectErrorStream(true)
+                .start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+            if (!proc.waitFor(15, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                FfprobeCheckResult(false, errorDetail = "Timeout ejecutando libffprobe.so -version", path = f.absolutePath)
+            } else {
+                val code = proc.exitValue()
+                val firstLine = out.lineSequence().firstOrNull().orEmpty()
+                if (code == 0 && firstLine.isNotBlank()) {
+                    FfprobeCheckResult(true, versionLine = firstLine, path = f.absolutePath)
+                } else {
+                    FfprobeCheckResult(
+                        ok = false,
+                        errorDetail = "exitCode=$code salida=${out.ifBlank { "(vacía)" }.take(400)}",
+                        path = f.absolutePath
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            FfprobeCheckResult(
+                ok = false,
+                errorDetail = "${e.javaClass.simpleName}: ${e.message}",
+                path = f.absolutePath
+            )
+        }.also { cachedFfprobeCheck = it }
     }
 
-    fun isNm3u8dlReAvailable(context: Context): Boolean {
-        val f = nM3u8dlReFile(context)
-        return f.exists() && f.length() > 1024L && f.canExecute()
-    }
+    fun isFfprobeAvailable(context: Context): Boolean = testFfprobeVersion(context).ok
 
     fun formatCommandForLog(cmd: List<String>): String {
         return cmd.joinToString(" ") { arg ->
@@ -76,15 +116,16 @@ object BinaryTools {
         val headersBlock = byLower.values.joinToString("") { (k, v) -> "$k: $v\r\n" }
         return ua to headersBlock
     }
-
-    fun verifyWithFfprobe(
+        fun verifyWithFfprobe(
         context: Context,
         file: File,
         onLog: (String) -> Unit
     ): ProbeResult {
-        if (!isFfprobeAvailable(context)) {
-            onLog("ffprobe no disponible en el APK; no se pudo verificar estructura")
-            return ProbeResult(available = false, ok = false, reason = "ffprobe no empaquetado")
+        val check = testFfprobeVersion(context)
+        if (!check.ok) {
+            val err = "ffprobe falló al iniciar: ${check.errorDetail}"
+            onLog(err)
+            return ProbeResult(available = false, ok = false, reason = err)
         }
         return try {
             val cmd = listOf(
@@ -103,7 +144,7 @@ object BinaryTools {
                 return ProbeResult(true, false, reason = "ffprobe timeout")
             }
             if (proc.exitValue() != 0 || out.isBlank()) {
-                val msg = err.trim().ifBlank { "Exit ${proc.exitValue()}" }.take(220)
+                val msg = err.trim().ifBlank { "Exit ${proc.exitValue()}" }.take(300)
                 onLog("ffprobe error: $msg")
                 return ProbeResult(true, false, reason = "Archivo ilegible: $msg")
             }
@@ -115,6 +156,8 @@ object BinaryTools {
             var hasAudio = false
             var vCodec = ""
             var aCodec = ""
+            var width = 0
+            var height = 0
             if (streams != null) {
                 for (i in 0 until streams.length()) {
                     val s = streams.getJSONObject(i)
@@ -122,6 +165,8 @@ object BinaryTools {
                         "video" -> {
                             hasVideo = true
                             vCodec = s.optString("codec_name")
+                            width = s.optInt("width", 0)
+                            height = s.optInt("height", 0)
                         }
                         "audio" -> {
                             hasAudio = true
@@ -137,7 +182,7 @@ object BinaryTools {
                 else -> "OK"
             }
             val ok = hasVideo && hasAudio && duration > 0.5
-            onLog("ffprobe: dur=${String.format("%.1f", duration)}s video=$hasVideo($vCodec) audio=$hasAudio($aCodec) → $reason")
+            onLog("ffprobe: dur=${String.format("%.1f", duration)}s res=${width}x${height} video=$hasVideo($vCodec) audio=$hasAudio($aCodec) → $reason")
             ProbeResult(
                 available = true,
                 ok = ok,
@@ -146,11 +191,14 @@ object BinaryTools {
                 hasAudio = hasAudio,
                 videoCodec = vCodec,
                 audioCodec = aCodec,
+                width = width,
+                height = height,
                 reason = reason
             )
         } catch (e: Exception) {
-            onLog("ffprobe excepción: ${e.message}")
-            ProbeResult(true, false, reason = "Excepción ffmpeg/ffprobe: ${e.message}")
+            val msg = "${e.javaClass.simpleName}: ${e.message}"
+            onLog("ffprobe excepción: $msg")
+            ProbeResult(true, false, reason = msg)
         }
     }
 
@@ -227,7 +275,8 @@ object BinaryTools {
     fun buildFfmpegRecordCommand(
         context: Context,
         stream: StreamQuality,
-        outputFile: File
+        outputFile: File,
+        startMode: StartMode = StartMode.LIVE_NOW
     ): List<String> {
         val ff = ffmpegFile(context).absolutePath
         val (ua, headersStr) = buildNormalizedHeaders(stream)
@@ -242,6 +291,14 @@ object BinaryTools {
         if (headersStr.isNotBlank()) {
             cmd.addAll(listOf("-headers", headersStr))
         }
+        if (stream.format == StreamFormat.HLS) {
+            cmd.addAll(
+                listOf(
+                    "-live_start_index",
+                    if (startMode == StartMode.FROM_START) "0" else "-3"
+                )
+            )
+        }
         cmd.addAll(
             listOf(
                 "-reconnect", "1",
@@ -255,46 +312,6 @@ object BinaryTools {
                 outputFile.absolutePath
             )
         )
-        return cmd
-    }
-
-    fun buildNm3u8dlReCommand(
-        context: Context,
-        stream: StreamQuality,
-        saveDir: File,
-        saveName: String,
-        maxRetries: Int
-    ): List<String> {
-        val exe = nM3u8dlReFile(context).absolutePath
-        val tmpDir = File(saveDir, "tmp_${saveName.take(20)}").apply { mkdirs() }
-        val (ua, headersStr) = buildNormalizedHeaders(stream)
-        val cmd = mutableListOf(
-            exe,
-            stream.url,
-            "--save-dir", saveDir.absolutePath,
-            "--tmp-dir", tmpDir.absolutePath,
-            "--save-name", saveName,
-            "--no-ansi-color",
-            "--download-retry-count", maxRetries.toString(),
-            "--live-real-time-merge",
-            "--live-keep-segments", "false",
-            "--live-wait-time", "3",
-            "--live-take-count", "16",
-            "--del-after-done",
-            "--thread-count", "4",
-            "-H", "User-Agent: $ua"
-        )
-        if (isFfmpegAvailable(context)) {
-            cmd.addAll(listOf("--ffmpeg-binary-path", ffmpegFile(context).absolutePath))
-        }
-        headersStr.split("\r\n").forEach { h ->
-            if (h.isNotBlank()) cmd.addAll(listOf("-H", h))
-        }
-        if (stream.formatId.isNotBlank() && stream.format == StreamFormat.DASH) {
-            cmd.addAll(listOf("-sv", "id=${stream.formatId}", "-sa", "best"))
-        } else {
-            cmd.add("--auto-select")
-        }
         return cmd
     }
 }
