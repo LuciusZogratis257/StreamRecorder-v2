@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,7 +73,6 @@ class RecordingService : Service() {
         val pageUrl = req.stream.pageUrl.ifBlank { req.stream.url }
         val isTikTok = pageUrl.contains("tiktok.com", ignoreCase = true)
 
-        // Bloqueo estricto de seguridad para TikTok: nunca grabar sin coincidencia y is_live=true
         if (isTikTok) {
             val exp = req.stream.expectedUser.trim().lowercase()
             val res = req.stream.resolvedUser.trim().lowercase()
@@ -85,7 +85,10 @@ class RecordingService : Service() {
                     resolvedUser = res,
                     roomId = req.stream.roomId,
                     streamTitle = req.stream.titleHint,
-                    logs = listOf("[1/5] Entrada: $pageUrl", "[2/5] ABORTADO: $err (esperado=@$exp, resuelto=@$res, is_live=${req.stream.isLive})")
+                    logs = listOf(
+                        "[1/5] Entrada: $pageUrl",
+                        "[2/5] ABORTADO: $err (esperado=@$exp, resuelto=@$res, is_live=${req.stream.isLive})"
+                    )
                 )
                 stopSelf()
                 return
@@ -99,13 +102,14 @@ class RecordingService : Service() {
             req.stream.channelHint.ifBlank { StorageHelper.inferChannelFromUrl(pageUrl) }
         }
         val baseName = StorageHelper.buildBaseFileName(channel, req.stream.label)
-        val rawExt = req.stream.format.ext
+        // Siempre grabar primero a .ts (o .flv), nunca directo a .mp4
+        val rawExt = if (req.stream.format == StreamFormat.FLV) "flv" else "ts"
         val targetDisplay = if (req.remuxToMp4) "$baseName.mp4" else "$baseName.$rawExt"
 
         val initLogs = mutableListOf(
             "[1/5] Entrada: $pageUrl",
             "[2/5] Datos: esperado=@${req.stream.expectedUser.ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.ifBlank { channel }} room_id=${req.stream.roomId.ifBlank { "-" }} título='${req.stream.titleHint}' is_live=${req.stream.isLive}",
-            "[3/5] Motor=${currentEngine.label} → URL=${req.stream.url.take(120)}"
+            "[3/5] Motor=${currentEngine.label} → URL=${req.stream.url}"
         )
 
         _state.value = RecordingUiState(
@@ -125,13 +129,14 @@ class RecordingService : Service() {
 
         startForegroundCompat(buildNotification())
         acquireLocks()
-
-        recordJob = serviceScope.launch {
+                recordJob = serviceScope.launch {
             val tempDir = StorageHelper.getTempDir(this@RecordingService)
             val tempRaw = File(tempDir, "$baseName.$rawExt")
             val tempMp4 = File(tempDir, "$baseName.mp4")
             var recordedFile: File = tempRaw
             val startedMs = System.currentTimeMillis()
+            var lastFfmpegExit = -1
+            var lastStderrLine = ""
 
             try {
                 _state.update { it.copy(statusText = "Grabando (${currentEngine.label})") }
@@ -139,13 +144,57 @@ class RecordingService : Service() {
 
                 when (currentEngine) {
                     RecordEngine.N_M3U8DL_RE -> {
-                        appendLog("[3/5] Entregando m3u8 validado a N_m3u8DL-RE")
                         val cmd = BinaryTools.buildNm3u8dlReCommand(this@RecordingService, req.stream, tempDir, baseName, req.maxRetries)
-                        recordedFile = runExternalProcess(cmd, tempDir, baseName, startedMs) ?: tempRaw
+                        appendLog("[N_M3U8DL CMD] ${BinaryTools.formatCommandForLog(cmd)}")
+                        val res = runExternalProcess(cmd, tempDir, baseName, startedMs, tag = "N_M3U8DL")
+                        recordedFile = res.file ?: tempRaw
+                        appendLog("[N_M3U8DL] exitCode=${res.exitCode} size=${StorageHelper.formatBytes(recordedFile.length())}")
+                        lastStderrLine = res.lastLine
                     }
                     RecordEngine.FFMPEG -> {
-                        val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw)
-                        runExternalProcess(cmd, tempDir, baseName, startedMs, directFile = tempRaw)
+                        var attempt = 0
+                        while (!isCancelled.get() && attempt < req.maxRetries) {
+                            attempt++
+                            val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw)
+                            if (attempt == 1) {
+                                appendLog("[FFMPEG CMD] ${BinaryTools.formatCommandForLog(cmd)}")
+                            } else {
+                                appendLog("[FFMPEG] Reintento $attempt/${req.maxRetries}...")
+                            }
+                            _state.update {
+                                it.copy(
+                                    retriesCount = attempt - 1,
+                                    statusText = if (attempt == 1) "Grabando (FFmpeg → .$rawExt)" else "Reintento FFmpeg $attempt/${req.maxRetries}"
+                                )
+                            }
+                            updateNotification()
+
+                            val res = runExternalProcess(cmd, tempDir, baseName, startedMs, directFile = tempRaw, tag = "FFMPEG")
+                            lastFfmpegExit = res.exitCode
+                            lastStderrLine = res.lastLine
+                            val sizeNow = if (tempRaw.exists()) tempRaw.length() else 0L
+                            appendLog("[FFMPEG] exitCode=${res.exitCode} • tamaño=${StorageHelper.formatBytes(sizeNow)}")
+
+                            if (isCancelled.get()) break
+                            if (res.exitCode == 0 && sizeNow > 1024L) break
+
+                            _state.update { it.copy(retriesCount = attempt) }
+                            updateNotification()
+
+                            if (sizeNow > 1024L) {
+                                appendLog("[FFMPEG] Se cortó con ${StorageHelper.formatBytes(sizeNow)} ya grabados; conservando .$rawExt para remux")
+                                break
+                            }
+                            if (attempt < req.maxRetries) {
+                                val waitMs = (1500L * attempt).coerceAtMost(8000L)
+                                appendLog("[FFMPEG] Error o 0 B (code=${res.exitCode}). Esperando ${waitMs / 1000}s antes de reintento ${attempt + 1}/${req.maxRetries}")
+                                var slept = 0L
+                                while (slept < waitMs && !isCancelled.get()) {
+                                    delay(250L)
+                                    slept += 250L
+                                }
+                            }
+                        }
                         recordedFile = tempRaw
                     }
                     RecordEngine.STREAMLINK -> {
@@ -159,7 +208,7 @@ class RecordingService : Service() {
                         recordedFile = File(res.second).takeIf { it.exists() } ?: tempRaw
                     }
                     else -> {
-                        appendLog("Aviso: usando respaldo OkHttp Nativo")
+                        appendLog("[OKHTTP] Grabando en .$rawExt (reintentos máx=${req.maxRetries})")
                         val native = NativeRecorder(
                             maxRetries = req.maxRetries, isPaused = isPaused, isCancelled = isCancelled,
                             onProgress = { b, sp, el, sg, rt ->
@@ -175,7 +224,12 @@ class RecordingService : Service() {
                 }
 
                 if (!recordedFile.exists() || recordedFile.length() < 1024L) {
-                    throw IllegalStateException("No se capturaron datos de video válidos")
+                    val detail = when {
+                        currentEngine == RecordEngine.FFMPEG -> "FFmpeg dejó 0 B (exitCode=$lastFfmpegExit). Último stderr: $lastStderrLine"
+                        lastStderrLine.isNotBlank() -> "0 B capturados. Último error: $lastStderrLine"
+                        else -> "No se capturaron datos de video válidos"
+                    }
+                    throw IllegalStateException(detail)
                 }
 
                 var finalToSave = recordedFile
@@ -184,9 +238,9 @@ class RecordingService : Service() {
                 var isCorrupted = false
                 var corruptedReason = ""
 
-                // [4/5] Remux real con FFmpeg (NUNCA renombrar .ts a .mp4)
+                // Remuxear a .mp4 recién al detener (nunca renombrar .ts a .mp4)
                 if (req.remuxToMp4 && !recordedFile.name.endsWith(".mp4", true)) {
-                    _state.update { it.copy(isRemuxing = true, statusText = "Remuxeando con FFmpeg...") }
+                    _state.update { it.copy(isRemuxing = true, statusText = "Remuxeando .$rawExt → .mp4...") }
                     updateNotification()
                     val (ffOk, ffMsg) = BinaryTools.remuxToMp4WithFfmpeg(this@RecordingService, recordedFile, tempMp4) { appendLog("[4/5] $it") }
                     val muxOk = if (ffOk) true else {
@@ -206,7 +260,6 @@ class RecordingService : Service() {
                     }
                 }
 
-                // [5/5] Verificación real con ffprobe (duración, video y audio)
                 val probe = BinaryTools.verifyWithFfprobe(this@RecordingService, finalToSave) { appendLog("[5/5] $it") }
                 if (probe.available && !probe.ok) {
                     isCorrupted = true
@@ -214,7 +267,6 @@ class RecordingService : Service() {
                     appendLog("[5/5] Marcada como DAÑADA: $corruptedReason")
                 }
 
-                // Miniatura desde el primer frame REAL del archivo guardado
                 val thumbPath = StorageHelper.extractRealFrameThumbnail(this@RecordingService, finalToSave, baseName)
                 val savedUri = StorageHelper.saveToDownloads(this@RecordingService, finalToSave, finalName)
                 val finalSize = finalToSave.length()
@@ -250,7 +302,11 @@ class RecordingService : Service() {
             } catch (e: Exception) {
                 appendLog("ERROR: ${e.message}")
                 _state.update {
-                    it.copy(isRecording = false, isPaused = false, isRemuxing = false, isCorrupted = true, corruptedReason = e.message.orEmpty(), statusText = "Error en grabación", lastError = e.message.orEmpty())
+                    it.copy(
+                        isRecording = false, isPaused = false, isRemuxing = false,
+                        isCorrupted = true, corruptedReason = e.message.orEmpty(),
+                        statusText = "Error en grabación", lastError = e.message.orEmpty()
+                    )
                 }
             } finally {
                 activeProcess = null
@@ -261,18 +317,26 @@ class RecordingService : Service() {
             }
         }
     }
+        private data class ProcessOutcome(val file: File?, val exitCode: Int, val lastLine: String)
 
-    private fun pyListener() = object : PythonProgressListener {
-        override fun onProgress(bytes: Long, speedBytesPerSec: Long, elapsedSec: Long, retries: Int) {
-            _state.update { it.copy(bytesDownloaded = bytes, speedBytesPerSec = speedBytesPerSec, elapsedSeconds = elapsedSec, retriesCount = retries) }
-            updateNotification()
+    private fun runExternalProcess(
+        cmd: List<String>,
+        saveDir: File,
+        baseName: String,
+        startedMs: Long,
+        directFile: File? = null,
+        tag: String = "PROC"
+    ): ProcessOutcome {
+        var lastLine = ""
+        val proc = try {
+            ProcessBuilder(cmd).redirectErrorStream(true).start()
+        } catch (e: Exception) {
+            val msg = "No se pudo iniciar proceso: ${e.message}"
+            appendLog("[$tag] $msg")
+            return ProcessOutcome(directFile, -1, msg)
         }
-        override fun onLog(message: String) = appendLog(message)
-    }
-
-    private fun runExternalProcess(cmd: List<String>, saveDir: File, baseName: String, startedMs: Long, directFile: File? = null): File? {
-        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
         activeProcess = proc
+
         val monitor = serviceScope.launch {
             var lastBytes = 0L
             var lastTime = System.currentTimeMillis()
@@ -283,22 +347,58 @@ class RecordingService : Service() {
                 val dt = ((now - lastTime) / 1000.0).coerceAtLeast(0.5)
                 val speed = ((bytes - lastBytes).coerceAtLeast(0L) / dt).toLong()
                 lastBytes = bytes; lastTime = now
-                _state.update { it.copy(bytesDownloaded = bytes, speedBytesPerSec = speed, elapsedSeconds = ((now - startedMs) / 1000L).coerceAtLeast(0L)) }
+                _state.update {
+                    it.copy(
+                        bytesDownloaded = bytes,
+                        speedBytesPerSec = speed,
+                        elapsedSeconds = ((now - startedMs) / 1000L).coerceAtLeast(0L)
+                    )
+                }
                 updateNotification()
-                kotlinx.coroutines.delay(1000L)
+                delay(1000L)
             }
         }
-        val reader = BufferedReader(InputStreamReader(proc.inputStream))
-        var line: String?
-        while (reader.readLine().also { line = it } != null) {
-            val l = line!!.trim()
-            if (l.isNotEmpty() && (l.contains("ERR", true) || l.contains("WARN", true) || l.contains("KB/s", true) || l.contains("MB/s", true))) {
-                appendLog(l.take(140))
+
+        try {
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val l = line!!.trim()
+                if (l.isNotEmpty()) {
+                    lastLine = l
+                    appendLog("[$tag] ${l.take(450)}")
+                }
             }
+        } catch (e: Exception) {
+            appendLog("[$tag] error leyendo stderr: ${e.message}")
         }
-        if (!proc.waitFor(12, TimeUnit.SECONDS)) proc.destroyForcibly()
+
+        val exitCode = try {
+            if (!proc.waitFor(12, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(3, TimeUnit.SECONDS)
+                -9
+            } else {
+                proc.exitValue()
+            }
+        } catch (_: InterruptedException) {
+            proc.destroyForcibly()
+            -2
+        }
         monitor.cancel()
-        return directFile ?: saveDir.listFiles()?.filter { it.isFile && it.name.startsWith(baseName) }?.maxByOrNull { it.length() }
+
+        val outFile = directFile ?: saveDir.listFiles()
+            ?.filter { it.isFile && it.name.startsWith(baseName) }
+            ?.maxByOrNull { it.length() }
+        return ProcessOutcome(outFile, exitCode, lastLine)
+    }
+
+    private fun pyListener() = object : PythonProgressListener {
+        override fun onProgress(bytes: Long, speedBytesPerSec: Long, elapsedSec: Long, retries: Int) {
+            _state.update { it.copy(bytesDownloaded = bytes, speedBytesPerSec = speedBytesPerSec, elapsedSeconds = elapsedSec, retriesCount = retries) }
+            updateNotification()
+        }
+        override fun onLog(message: String) = appendLog(message)
     }
 
     private fun resolveEngine(requested: RecordEngine, stream: StreamQuality): RecordEngine {
@@ -307,7 +407,10 @@ class RecordingService : Service() {
                 appendLog("Aviso: N_m3u8DL-RE no empaquetado; usando respaldo")
                 if (BinaryTools.isFfmpegAvailable(this)) RecordEngine.FFMPEG else RecordEngine.NATIVE_OKHTTP
             }
-            RecordEngine.FFMPEG -> if (BinaryTools.isFfmpegAvailable(this)) requested else RecordEngine.NATIVE_OKHTTP
+            RecordEngine.FFMPEG -> if (BinaryTools.isFfmpegAvailable(this)) requested else {
+                appendLog("Aviso: FFmpeg no empaquetado; usando OkHttp Nativo")
+                RecordEngine.NATIVE_OKHTTP
+            }
             RecordEngine.AUTO -> when {
                 (stream.format == StreamFormat.HLS || stream.format == StreamFormat.DASH) && BinaryTools.isNm3u8dlReAvailable(this) -> RecordEngine.N_M3U8DL_RE
                 BinaryTools.isFfmpegAvailable(this) -> RecordEngine.FFMPEG
@@ -328,7 +431,7 @@ class RecordingService : Service() {
     }
 
     private fun appendLog(msg: String) {
-        _state.update { s -> s.copy(logs = (s.logs + msg).takeLast(50)) }
+        _state.update { s -> s.copy(logs = (s.logs + msg).takeLast(200)) }
     }
 
     private fun acquireLocks() {
@@ -383,16 +486,16 @@ class RecordingService : Service() {
 
     private fun updateDoneNotification() {
         val s = _state.value
-                val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(s.statusText)
             .setContentText("${s.outputFileName} • ${StorageHelper.formatBytes(s.bytesDownloaded)}")
-            .setAutoCancel(true)
-            .setContentIntent(open).build()
+            .setAutoCancel(true).setContentIntent(open).build()
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, n)
     }
-        override fun onDestroy() {
+
+    override fun onDestroy() {
         isCancelled.set(true); PythonBridge.requestStop(this)
         try { activeProcess?.destroy() } catch (_: Exception) {}
         releaseLocks(); recordJob?.cancel(); serviceScope.cancel(); super.onDestroy()
@@ -402,9 +505,7 @@ class RecordingService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "stream_recorder_channel"
-        private const val
-
-                NOTIF_ID = 1001
+        private const val NOTIF_ID = 1001
         const val ACTION_START = "com.personal.streamrecorder.START"
         const val ACTION_PAUSE = "com.personal.streamrecorder.PAUSE"
         const val ACTION_RESUME = "com.personal.streamrecorder.RESUME"
@@ -413,14 +514,13 @@ class RecordingService : Service() {
         val state: StateFlow<RecordingUiState> = _state.asStateFlow()
         @Volatile private var pendingRequest: StartRequest? = null
 
-                fun start(context: Context, req: StartRequest) {
+        fun start(context: Context, req: StartRequest) {
             pendingRequest = req
             val i = Intent(context, RecordingService::class.java).setAction(ACTION_START)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i) else context.startService(i)
         }
         fun pause(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_PAUSE)) }
         fun resume(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_RESUME)) }
-                fun stop(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_STOP)) }
+        fun stop(context: Context) { context.startService(Intent(context, RecordingService::class.java).setAction(ACTION_STOP)) }
     }
 }
-        
