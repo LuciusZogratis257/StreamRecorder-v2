@@ -30,29 +30,7 @@ object PythonBridge {
         }
     }
 
-    suspend fun resolveTikTokWithYtDlp(
-        context: Context,
-        url: String,
-        headers: Map<String, String>
-    ): TikTokResolveResult = withContext(Dispatchers.IO) {
-        return@withContext try {
-            val py = ensureStarted(context)
-            val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
-            val raw = py.getModule("extractor_bridge")
-                .callAttr("resolve_tiktok_live", url, JSONObject(headers).toString(), cookieFile, ffPath)
-                .toString()
-            val o = JSONObject(raw)
-            val steps = mutableListOf<String>()
-            val stepsArr = o.optJSONArray("steps")
-            if (stepsArr != null) {
-                for (i in 0 until stepsArr.length()) steps.add(stepsArr.optString(i))
-            }
-            val hdrMap = mutableMapOf<String, String>()
-            val hdrObj = o.optJSONObject("headers")
-            if (hdrObj != null) hdrObj.keys().forEach { k -> hdrMap[k] = hdrObj.optString(k) }
-
-            TikTokResolveResult(
+                TikTokResolveResult(
                 ok = o.optBoolean("ok", false),
                 inputUrl = o.optString("inputUrl", url),
                 expectedUser = o.optString("expectedUser", ""),
@@ -66,17 +44,21 @@ object PythonBridge {
                 bitrateKbps = o.optInt("bitrateKbps", 0),
                 headers = hdrMap,
                 rejectReason = o.optString("rejectReason", ""),
+                status = o.optString("status", if (o.optBoolean("ok", false)) "VERIFIED" else "UNVERIFIED"),
+                rawResponse = o.optString("rawResponse", ""),
                 steps = steps
             )
         } catch (t: Throwable) {
             TikTokResolveResult(
                 ok = false,
                 inputUrl = url,
-                rejectReason = "Ese usuario no está en vivo o TikTok redirigió a otro live",
-                steps = listOf("Error ejecutando yt-dlp: ${t.message}")
+                status = "UNVERIFIED",
+                rejectReason = "No pude verificar con yt-dlp: ${t.message}",
+                rawResponse = t.message.orEmpty(),
+                steps = listOf("UNVERIFIED (excepción yt-dlp): ${t.message}")
             )
-        }
-    }
+         }
+      }
 
     suspend fun extractWithYtDlp(
         context: Context,
