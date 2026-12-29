@@ -71,7 +71,8 @@ class RecordingService : Service() {
             return
         }
         val pageUrl = req.stream.pageUrl.ifBlank { req.stream.url }
-                if (isTikTok) {
+        val isTikTok = pageUrl.contains("tiktok.com", ignoreCase = true)
+            if (isTikTok) {
             val exp = req.stream.expectedUser.trim().lowercase()
             val res = req.stream.resolvedUser.trim().lowercase()
             val fromWebView = req.stream.source != StreamSource.YT_DLP &&
