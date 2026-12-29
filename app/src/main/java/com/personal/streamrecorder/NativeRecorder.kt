@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class NativeRecorder(
     private val maxRetries: Int = 10,
+    private val startMode: StartMode = StartMode.LIVE_NOW,
     private val isPaused: AtomicBoolean,
     private val isCancelled: AtomicBoolean,
     private val onProgress: (bytes: Long, speed: Long, elapsedSec: Long, segments: Int, retries: Int) -> Unit,
@@ -24,6 +25,7 @@ class NativeRecorder(
     fun recordHls(stream: StreamQuality, outputFile: File): Long {
         val seenSegments = LinkedHashSet<String>()
         var initDownloaded = false
+        var firstPlaylistHandled = false
         var totalBytes = 0L
         var segmentsCount = 0
         var emptyPolls = 0
@@ -50,7 +52,6 @@ class NativeRecorder(
                 playlistRetries = 0
 
                 if (playlistBody.contains("#EXT-X-STREAM-INF")) {
-                    // Si por error llego master playlist, elegir mejor variante
                     val best = kotlinx.coroutines.runBlocking {
                         ManifestParser.fetchAndParse(stream)
                     }.firstOrNull()
@@ -60,7 +61,21 @@ class NativeRecorder(
                     }
                 }
 
+                val mediaSeq = Regex("""#EXT-X-MEDIA-SEQUENCE:(\d+)""")
+                    .find(playlistBody)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                 val (initUri, segments) = ManifestParser.parseHlsMediaSegments(playlistBody, stream.url)
+
+                if (!firstPlaylistHandled) {
+                    firstPlaylistHandled = true
+                    if (startMode == StartMode.LIVE_NOW && segments.size > 3) {
+                        val toSkip = segments.dropLast(3)
+                        toSkip.forEach { seenSegments.add(it) }
+                        onLog("[OKHTTP] Modo=en vivo: omitidos ${toSkip.size} seg iniciales, arrancando en últimos 3 (seq=$mediaSeq)")
+                    } else {
+                        onLog("[OKHTTP] Modo=${startMode.logValue}: descargando ${segments.size} seg disponibles (seq=$mediaSeq)")
+                    }
+                }
+
                 if (!initUri.isNullOrBlank() && !initDownloaded) {
                     try {
                         val initBytes = fetchBytesWithRetry(initUri, stream.headers)
@@ -90,8 +105,7 @@ class NativeRecorder(
                         newCount++
                         seenSegments.add(segUrl)
                         if (seenSegments.size > 4000) {
-                            val first = seenSegments.iterator().next()
-                            seenSegments.remove(first)
+                            seenSegments.remove(seenSegments.iterator().next())
                         }
 
                         val now = System.currentTimeMillis()
@@ -127,8 +141,7 @@ class NativeRecorder(
         }
         return totalBytes
     }
-
-    fun recordDirectStream(stream: StreamQuality, outputFile: File): Long {
+        fun recordDirectStream(stream: StreamQuality, outputFile: File): Long {
         var totalBytes = 0L
         var retries = 0
         val startMs = System.currentTimeMillis()
@@ -144,9 +157,7 @@ class NativeRecorder(
                 try {
                     val req = buildRequest(stream.url, stream.headers)
                     client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException("HTTP ${resp.code}")
-                        }
+                        if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
                         val body = resp.body?.byteStream() ?: throw IllegalStateException("Body vacio")
                         retries = 0
                         while (!isCancelled.get()) {
@@ -167,7 +178,6 @@ class NativeRecorder(
                             }
                         }
                     }
-                    // Si termino limpio tras leer datos, salir
                     if (totalBytes > 0L && retries == 0) {
                         onLog("Flujo directo cerrado por el servidor")
                         break
@@ -187,9 +197,7 @@ class NativeRecorder(
 
     private fun buildRequest(url: String, headers: Map<String, String>): Request {
         val b = Request.Builder().url(url)
-        headers.forEach { (k, v) ->
-            if (v.isNotBlank()) b.header(k, v)
-        }
+        headers.forEach { (k, v) -> if (v.isNotBlank()) b.header(k, v) }
         return b.build()
     }
 
@@ -232,9 +240,7 @@ class NativeRecorder(
     }
 
     private fun waitIfPaused() {
-        while (isPaused.get() && !isCancelled.get()) {
-            Thread.sleep(250L)
-        }
+        while (isPaused.get() && !isCancelled.get()) Thread.sleep(250L)
     }
 
     private fun sleepBackoff(attempt: Int) {
