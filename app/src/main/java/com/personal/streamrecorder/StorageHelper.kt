@@ -278,6 +278,9 @@ object StorageHelper {
                 defaultRecordEngine = RecordEngine.entries.firstOrNull {
                     it.name == o.optString("record")
                 } ?: RecordEngine.AUTO,
+                defaultStartMode = StartMode.entries.firstOrNull {
+                    it.name == o.optString("startMode")
+                } ?: StartMode.LIVE_NOW,
                 remuxToMp4 = o.optBoolean("remux", true),
                 maxRetries = o.optInt("retries", 10).coerceIn(1, 30)
             )
@@ -290,6 +293,7 @@ object StorageHelper {
         val o = JSONObject().apply {
             put("extract", settings.defaultExtractEngine.name)
             put("record", settings.defaultRecordEngine.name)
+            put("startMode", settings.defaultStartMode.name)
             put("remux", settings.remuxToMp4)
             put("retries", settings.maxRetries)
         }
