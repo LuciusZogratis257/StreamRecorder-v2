@@ -504,12 +504,13 @@ class RecordingService : Service() {
         releaseLocks(); recordJob?.cancel(); serviceScope.cancel(); super.onDestroy()
     }
 
-    data class StartRequest(
+        data class StartRequest(
         val stream: StreamQuality,
         val engine: RecordEngine,
         val startMode: StartMode,
         val remuxToMp4: Boolean,
-        val maxRetries: Int
+        val maxRetries: Int,
+        val forceAllowUnverified: Boolean = false
     )
 
     companion object {
