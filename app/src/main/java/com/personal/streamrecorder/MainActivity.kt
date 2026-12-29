@@ -332,14 +332,18 @@ fun StreamRecorderMainScreen(
         selectedTab = 0
         isAnalyzing = true
 
-        if (normalized.contains("tiktok.com", true)) {
-            statusBanner = "Validando usuario y live en TikTok con yt-dlp..."
+                if (normalized.contains("tiktok.com", true)) {
+            statusBanner = "Cargando TikTok en WebView y verificando con yt-dlp..."
+            webViewRef?.loadUrl(normalized)
             scope.launch {
                 val headers = StreamSniffer.buildHeaders(normalized)
                 val r = PythonBridge.resolveTikTokWithYtDlp(context, normalized, headers)
                 tikTokInfo = r
                 r.steps.forEach { detectorLogs.add(it) }
+                if (r.rawResponse.isNotBlank()) detectorLogs.add("RAW TikTok: ${r.rawResponse.take(350)}")
+
                 if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
+                    val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
                     val item = StreamQuality(
                         id = "TT_${r.roomId}",
                         url = r.m3u8Url,
@@ -347,7 +351,7 @@ fun StreamRecorderMainScreen(
                         label = r.qualityLabel,
                         resolution = r.resolution,
                         bitrateKbps = r.bitrateKbps,
-                        format = StreamFormat.HLS,
+                        format = if (fmt == StreamFormat.HTTP) StreamFormat.HLS else fmt,
                         source = StreamSource.YT_DLP,
                         headers = r.headers,
                         titleHint = r.title,
@@ -362,14 +366,17 @@ fun StreamRecorderMainScreen(
                     validatedLive.value = item
                     validatedVariants.add(item)
                     statusBanner = "Live detectado: @${r.resolvedUser} • ${r.qualityLabel}"
+                } else if (validatedLive.value != null && r.status != "REDIRECT_MISMATCH") {
+                    statusBanner = "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
+                } else if (r.status == "UNVERIFIED") {
+                    statusBanner = "No pude verificar con yt-dlp; sigue reproduciendo o pulsa 'Grabar de todas formas'"
                 } else {
-                    statusBanner = r.rejectReason.ifBlank { "Ese usuario no está en vivo o TikTok redirigió a otro live" }
+                    statusBanner = r.rejectReason.ifBlank { "No pude verificar el live" }
                 }
                 isAnalyzing = false
             }
             return
-        }
-
+                }
         statusBanner = "Aún no se detectó el live, sigue reproduciendo"
         if (engine == ExtractEngine.AUTO || engine == ExtractEngine.WEBVIEW) {
             webViewRef?.loadUrl(normalized)
