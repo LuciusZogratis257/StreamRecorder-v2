@@ -138,15 +138,58 @@ object StorageHelper {
         }
     }
 
-    fun writeNetscapeCookies(context: Context, url: String): String {
+    private fun normalizeCookieDomain(host: String): String {
+        val h = host.lowercase().trimStart('.')
+        return when {
+            h.startsWith("www.") -> ".${h.removePrefix("www.")}"
+            h.startsWith("m.") -> ".${h.removePrefix("m.")}"
+            h.startsWith("vm.") && h.contains("tiktok.com") -> ".tiktok.com"
+            else -> ".$h"
+        }
+    }
+
+    private fun readMergedCookies(url: String): String {
+        val cm = CookieManager.getInstance()
+        val parts = LinkedHashMap<String, String>()
+        val candidates = mutableListOf(url)
+        try {
+            val uri = Uri.parse(url)
+            val host = uri.host.orEmpty().lowercase()
+            val scheme = uri.scheme?.ifBlank { "https" } ?: "https"
+            val rootHost = host.removePrefix("www.").removePrefix("m.")
+            if (rootHost.isNotBlank() && rootHost != host) {
+                candidates.add("$scheme://$rootHost/")
+            }
+            if (host.contains("tiktok.com")) {
+                candidates.add("https://www.tiktok.com/")
+                candidates.add("https://tiktok.com/")
+            }
+        } catch (_: Exception) {
+        }
+        for (c in candidates.distinct()) {
+            val raw = try { cm.getCookie(c).orEmpty() } catch (_: Exception) { "" }
+            raw.split(";").forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val name = part.substring(0, idx).trim()
+                    val value = part.substring(idx + 1).trim()
+                    if (name.isNotEmpty()) parts[name] = value
+                }
+            }
+        }
+        return parts.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    fun writeNetscapeCookies(context: Context, url: String, sessionTag: String = "default"): String {
         return try {
-            val cookieStr = CookieManager.getInstance().getCookie(url).orEmpty()
+            val cookieStr = readMergedCookies(url)
             if (cookieStr.isBlank()) return ""
             val host = Uri.parse(url).host.orEmpty()
             if (host.isBlank()) return ""
-            val domain = if (host.startsWith(".")) host else ".$host"
+            val domain = normalizeCookieDomain(host)
             val expires = (System.currentTimeMillis() / 1000L) + 86400L * 30L
-            val file = File(context.cacheDir, "webview_cookies.txt")
+            val safeTag = sanitizeName(sessionTag, "default")
+            val file = File(context.cacheDir, "webview_cookies_$safeTag.txt")
             val sb = StringBuilder("# Netscape HTTP Cookie File\n")
             cookieStr.split(";").forEach { part ->
                 val idx = part.indexOf('=')
@@ -165,7 +208,7 @@ object StorageHelper {
 
     fun getCookiesMap(url: String): Map<String, String> {
         return try {
-            val raw = CookieManager.getInstance().getCookie(url).orEmpty()
+            val raw = readMergedCookies(url)
             if (raw.isBlank()) return emptyMap()
             buildMap {
                 raw.split(";").forEach { part ->

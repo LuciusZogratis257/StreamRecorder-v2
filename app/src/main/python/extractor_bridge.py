@@ -6,35 +6,58 @@ import time
 import traceback
 
 _state_lock = threading.Lock()
-_stop_flag = False
-_pause_event = threading.Event()
-_pause_event.set()
+_sessions = {}
 
 
-def request_stop():
-    global _stop_flag
+def _get_session_ctrl(session_id: str = "default"):
+    sid = str(session_id or "default")
     with _state_lock:
-        _stop_flag = True
-    _pause_event.set()
+        ctrl = _sessions.get(sid)
+        if ctrl is None:
+            ev = threading.Event()
+            ev.set()
+            ctrl = {"stop": False, "pause": ev}
+            _sessions[sid] = ctrl
+        return ctrl
 
 
-def set_paused(paused: bool):
+def request_stop(session_id: str = "default"):
+    if session_id == "__ALL__":
+        with _state_lock:
+            for ctrl in _sessions.values():
+                ctrl["stop"] = True
+                ctrl["pause"].set()
+        return
+    ctrl = _get_session_ctrl(session_id)
+    with _state_lock:
+        ctrl["stop"] = True
+    ctrl["pause"].set()
+
+
+def set_paused(paused: bool, session_id: str = "default"):
+    ctrl = _get_session_ctrl(session_id)
     if paused:
-        _pause_event.clear()
+        ctrl["pause"].clear()
     else:
-        _pause_event.set()
+        ctrl["pause"].set()
 
 
-def _reset_flags():
-    global _stop_flag
+def _reset_flags(session_id: str = "default"):
+    ctrl = _get_session_ctrl(session_id)
     with _state_lock:
-        _stop_flag = False
-    _pause_event.set()
+        ctrl["stop"] = False
+    ctrl["pause"].set()
 
 
-def _should_stop() -> bool:
+def _should_stop(session_id: str = "default") -> bool:
+    ctrl = _get_session_ctrl(session_id)
     with _state_lock:
-        return _stop_flag
+        return bool(ctrl["stop"])
+
+
+def _is_paused(session_id: str = "default") -> bool:
+    ctrl = _get_session_ctrl(session_id)
+    return not ctrl["pause"].is_set()
 
 
 def get_versions() -> str:
@@ -87,6 +110,90 @@ def _extract_room_id(info: dict, url: str) -> str:
     return m.group(1) if m else str(info.get("id") or "")
 
 
+def _probe_tiktok_webcast_api(expected: str, headers: dict, steps: list) -> dict:
+    """Consulta de respaldo room_id/is_live usando las mismas cookies y User-Agent del WebView."""
+    api_url = f"https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54&uniqueId={expected}"
+    try:
+        import requests
+        req_headers = dict(headers)
+        req_headers.setdefault("Accept", "application/json, text/plain, */*")
+        req_headers.setdefault("Referer", f"https://www.tiktok.com/@{expected}/live")
+        req_headers.setdefault("Origin", "https://www.tiktok.com")
+        resp = requests.get(api_url, headers=req_headers, timeout=15)
+        raw_text = (resp.text or "")[:1000]
+        steps.append(f"API room/info HTTP {resp.status_code} ({len(resp.text or '')} chars)")
+        if resp.status_code != 200 or not resp.text.strip():
+            return {"ok": False, "status": "UNVERIFIED", "raw": f"HTTP {resp.status_code}: {raw_text}"}
+        data = resp.json()
+        payload = data.get("data") or {}
+        user_obj = payload.get("user") or {}
+        live_room = payload.get("liveRoom") or {}
+        room_id = str(user_obj.get("roomId") or live_room.get("roomId") or "").strip()
+        resolved = _norm_user(user_obj.get("uniqueId") or "")
+        room_status = live_room.get("status")
+        title = str(live_room.get("title") or "").strip()
+
+        pull_url = ""
+        quality_label = "Best"
+        stream_data_str = ((live_room.get("streamData") or {}).get("pull_data") or {}).get("stream_data") or ""
+        if stream_data_str:
+            try:
+                sd = json.loads(stream_data_str)
+                d_map = sd.get("data") or {}
+                for pref in ("origin", "uhd", "hd", "sd", "ld"):
+                    entry = (d_map.get(pref) or {}).get("main") or {}
+                    cand = entry.get("hls") or entry.get("flv") or ""
+                    if cand:
+                        pull_url = cand
+                        quality_label = pref.upper()
+                        break
+            except Exception:
+                pass
+        if not pull_url:
+            pull_url = str(live_room.get("hls_pull_url") or live_room.get("flv_pull_url") or "").strip()
+
+        steps.append(f"API room/info → @{resolved or '?'} room_id={room_id or '-'} status={room_status} url={'sí' if pull_url else 'no'}")
+
+        if not resolved and not room_id:
+            return {"ok": False, "status": "UNVERIFIED", "raw": raw_text}
+
+        if room_status == 2:
+            return {
+                "ok": bool(pull_url),
+                "status": "VERIFIED" if pull_url else "UNVERIFIED",
+                "resolvedUser": resolved or expected,
+                "roomId": room_id,
+                "title": title,
+                "isLive": True,
+                "m3u8Url": pull_url,
+                "qualityLabel": quality_label,
+                "raw": raw_text,
+            }
+        if room_status == 4:
+            return {
+                "ok": False,
+                "status": "OFFLINE",
+                "resolvedUser": resolved or expected,
+                "roomId": room_id,
+                "title": title,
+                "isLive": False,
+                "raw": raw_text,
+            }
+        return {
+            "ok": False,
+            "status": "UNVERIFIED",
+            "resolvedUser": resolved,
+            "roomId": room_id,
+            "title": title,
+            "isLive": False,
+            "raw": raw_text,
+        }
+    except Exception as e:
+        msg = f"API room/info error: {e}"
+        steps.append(msg[:300])
+        return {"ok": False, "status": "UNVERIFIED", "raw": msg[:1000]}
+
+
 def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmpeg_path: str = "") -> str:
     steps = [f"Entrada TikTok: {url}"]
     expected = _extract_expected_tiktok_user(url)
@@ -104,7 +211,7 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
     base_headers.setdefault("Referer", "https://www.tiktok.com/")
     base_headers.setdefault("Origin", "https://www.tiktok.com")
 
-    # 2 intentos: el segundo fuerza explícitamente cookies/UA del WebView
+    # 2 intentos yt-dlp: el segundo fuerza explícitamente cookies/UA del WebView
     last_raw = ""
     last_err = ""
     info = None
@@ -129,16 +236,47 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
             if info:
-                steps.append(f"yt-dlp intento {attempt}: respuesta obtenida")
-                break
-            last_raw = "extract_info devolvió None/vacío"
-            steps.append(f"yt-dlp intento {attempt}: vacío")
+                has_core = bool(info.get("uploader") or info.get("uploader_id") or info.get("room_id") or info.get("formats"))
+                steps.append(f"yt-dlp intento {attempt}: respuesta obtenida (datos={'completos' if has_core else 'vacíos'})")
+                if has_core or attempt == 2:
+                    break
+                info = None
+            else:
+                last_raw = "extract_info devolvió None/vacío"
+                steps.append(f"yt-dlp intento {attempt}: vacío")
         except Exception as e:
             last_err = str(e)
             last_raw = last_err[:1000]
             steps.append(f"yt-dlp intento {attempt} error: {last_err[:300]}")
-            if attempt == 1:
-                time.sleep(1.2)
+        if attempt == 1:
+            time.sleep(1.2)
+
+    def _try_api_fallback(prev_raw: str):
+        api_res = _probe_tiktok_webcast_api(expected, base_headers, steps)
+        if api_res.get("ok") and api_res.get("m3u8Url"):
+            steps.append(f"VERIFIED (API WebView): {api_res.get('qualityLabel', 'Best')} room_id={api_res.get('roomId', '')}")
+            return json.dumps({
+                "ok": True, "inputUrl": url, "expectedUser": expected,
+                "resolvedUser": api_res.get("resolvedUser", expected),
+                "title": api_res.get("title", ""), "isLive": True,
+                "roomId": api_res.get("roomId", ""), "m3u8Url": api_res["m3u8Url"],
+                "qualityLabel": api_res.get("qualityLabel", "Best"),
+                "resolution": "", "bitrateKbps": 0, "headers": base_headers,
+                "status": "VERIFIED", "rawResponse": "", "steps": steps,
+            })
+        if api_res.get("status") == "OFFLINE":
+            msg = "TikTok confirmó vía API que este usuario está offline"
+            steps.append(f"OFFLINE: {msg}")
+            return json.dumps({
+                "ok": False, "inputUrl": url, "expectedUser": expected,
+                "resolvedUser": api_res.get("resolvedUser", expected),
+                "title": api_res.get("title", ""), "isLive": False,
+                "roomId": api_res.get("roomId", ""), "status": "OFFLINE",
+                "rejectReason": msg,
+                "rawResponse": (api_res.get("raw") or prev_raw)[:1000],
+                "steps": steps,
+            })
+        return None
 
     if not info:
         err_low = last_err.lower()
@@ -146,6 +284,10 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
             "is not currently live", "not currently live", "room has ended",
             "user is offline", "is offline", "live has ended",
         ))
+        api_override = _try_api_fallback(last_raw)
+        if api_override:
+            return api_override
+
         status = "OFFLINE" if clearly_offline else "UNVERIFIED"
         reason = (
             "TikTok indicó que este usuario está offline"
@@ -203,8 +345,11 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
 
     steps.append(f"yt-dlp → @{resolved_user or '?'} is_live={is_live} status='{live_status}' room_id={room_id or '-'} formats={len(formats)}")
 
-    # Datos vacíos = NO pude verificar (NO bloquear como si estuviera offline)
+    # Datos vacíos = NO pude verificar (reintentar API con cookies/UA WebView antes de rendirse)
     if not resolved_user and not room_id and live_status not in ("not_live", "was_live", "is_upcoming"):
+        api_override = _try_api_fallback(raw_snapshot)
+        if api_override:
+            return api_override
         msg = "No pude verificar (TikTok devolvió datos vacíos: @?, room_id -)"
         steps.append(f"UNVERIFIED: {msg} | raw={raw_snapshot}")
         return json.dumps({
@@ -225,14 +370,19 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
             "rawResponse": raw_snapshot, "steps": steps,
         })
 
-    # Respuesta explícita de offline
+    # Respuesta explícita de offline (si room_id está vacío y live_status vacío, NO bloquear como offline)
     if not is_live:
-        clearly_offline = live_status in ("not_live", "was_live", "is_upcoming") or raw_is_live is False
-        st = "OFFLINE" if (clearly_offline and resolved_user) else "UNVERIFIED"
+        explicit_status_offline = live_status in ("not_live", "was_live", "is_upcoming")
+        explicit_bool_offline = (raw_is_live is False and bool(room_id) and bool(resolved_user))
+        if not explicit_status_offline and not explicit_bool_offline:
+            api_override = _try_api_fallback(raw_snapshot)
+            if api_override:
+                return api_override
+        st = "OFFLINE" if ((explicit_status_offline or explicit_bool_offline) and resolved_user) else "UNVERIFIED"
         msg = (
             "TikTok confirmó que este usuario está offline"
             if st == "OFFLINE"
-            else "No pude verificar si está en vivo"
+            else "No pude verificar si está en vivo (datos incompletos de TikTok)"
         )
         steps.append(f"{st}: {msg} | raw={raw_snapshot}")
         return json.dumps({
@@ -252,6 +402,9 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
         )
     ]
     if not playable:
+        api_override = _try_api_fallback(raw_snapshot)
+        if api_override:
+            return api_override
         msg = "Live confirmado, pero yt-dlp no devolvió .m3u8 ni .flv (usa WebView)"
         steps.append(f"UNVERIFIED: {msg} | raw={raw_snapshot}")
         return json.dumps({
@@ -342,7 +495,8 @@ def extract_with_ytdlp(url: str, headers_json: str, cookie_file: str = "", ffmpe
         uploader = (info.get("uploader") or info.get("channel") or info.get("uploader_id") or "") if info else ""
         is_live = bool(info and (info.get("is_live") is True or info.get("live_status") == "is_live"))
         streams = []
-        for f in (info.get("formats") or []) if info else []:
+        raw_formats = (info.get("formats") or []) if info else []
+        for f in raw_formats:
             f_url = f.get("url")
             if not f_url:
                 continue
@@ -371,6 +525,29 @@ def extract_with_ytdlp(url: str, headers_json: str, cookie_file: str = "", ffmpe
                 "source": "YT_DLP",
                 "formatId": str(f.get("format_id") or ""),
                 "codecs": f"{vcodec}/{acodec}".strip("/"),
+                "headers": f_headers,
+                "isLive": is_live,
+                "roomId": _extract_room_id(info, url),
+            })
+
+        if not streams and info and info.get("url"):
+            direct_url = str(info.get("url"))
+            f_headers = dict(headers)
+            if info.get("http_headers"):
+                f_headers.update(info["http_headers"])
+            w = info.get("width") or 0
+            h = info.get("height") or 0
+            fps = info.get("fps") or 0
+            streams.append({
+                "url": direct_url,
+                "label": f"{h}p" if h > 0 else "Best",
+                "resolution": f"{w}x{h}" if w > 0 and h > 0 else "",
+                "bitrateKbps": int(info.get("tbr") or 0),
+                "fps": int(round(fps)) if fps else 0,
+                "format": _detect_format(direct_url, info.get("ext", ""), info.get("protocol", "")),
+                "source": "YT_DLP",
+                "formatId": str(info.get("format_id") or "best"),
+                "codecs": f"{info.get('vcodec') or ''}/{info.get('acodec') or ''}".strip("/"),
                 "headers": f_headers,
                 "isLive": is_live,
                 "roomId": _extract_room_id(info, url),
@@ -426,8 +603,8 @@ def extract_with_streamlink(url: str, headers_json: str, cookies_json: str, ffmp
         return json.dumps({"ok": False, "error": str(e)})
 
 
-def record_with_streamlink(page_url, quality_name, output_path, headers_json, cookies_json, ffmpeg_path, listener) -> str:
-    _reset_flags()
+def record_with_streamlink(page_url, quality_name, output_path, headers_json, cookies_json, ffmpeg_path, listener, session_id="default") -> str:
+    _reset_flags(session_id)
     try:
         from streamlink import Streamlink
         headers = json.loads(headers_json) if headers_json else {}
@@ -450,13 +627,13 @@ def record_with_streamlink(page_url, quality_name, output_path, headers_json, co
         total_bytes, last_bytes, retries = 0, 0, 0
         start_ts = last_report = time.time()
         with open(output_path, "wb") as out:
-            while not _should_stop():
+            while not _should_stop(session_id):
                 fd = None
                 try:
                     fd = chosen.open()
                     retries = 0
-                    while not _should_stop():
-                        if not _pause_event.is_set():
+                    while not _should_stop(session_id):
+                        if _is_paused(session_id):
                             time.sleep(0.25)
                             continue
                         chunk = fd.read(65536)
@@ -488,8 +665,8 @@ def record_with_streamlink(page_url, quality_name, output_path, headers_json, co
         return json.dumps({"ok": False, "error": str(e)})
 
 
-def record_with_ytdlp(target_url, format_id, output_path, headers_json, cookie_file, ffmpeg_path, listener) -> str:
-    _reset_flags()
+def record_with_ytdlp(target_url, format_id, output_path, headers_json, cookie_file, ffmpeg_path, listener, session_id="default") -> str:
+    _reset_flags(session_id)
     try:
         import yt_dlp
         headers = json.loads(headers_json) if headers_json else {}
@@ -500,9 +677,9 @@ def record_with_ytdlp(target_url, format_id, output_path, headers_json, cookie_f
             pass
 
         def hook(d):
-            if _should_stop():
+            if _should_stop(session_id):
                 raise StopError("Detenido por usuario")
-            while not _pause_event.is_set() and not _should_stop():
+            while _is_paused(session_id) and not _should_stop(session_id):
                 time.sleep(0.25)
             listener.onProgress(int(d.get("downloaded_bytes") or 0), int(d.get("speed") or 0), int(time.time() - start_ts), 0)
 

@@ -130,6 +130,8 @@ data class TikTokResolveResult(
 )
 
 data class RecordingUiState(
+    val sessionId: String = "default",
+    val sourceUrl: String = "",
     val isRecording: Boolean = false,
     val isPaused: Boolean = false,
     val isRemuxing: Boolean = false,

@@ -2,6 +2,9 @@ package com.personal.streamrecorder
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -19,12 +22,14 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,19 +43,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -70,6 +85,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -116,6 +132,33 @@ private val AppDarkColors = darkColorScheme(
     onBackground = ComposeColor(0xFFEAECEF),
     onSurface = ComposeColor(0xFFEAECEF)
 )
+
+private data class PlatformTemplate(
+    val name: String,
+    val exploreUrl: String,
+    val buildLiveUrl: (String) -> String
+)
+
+private val SUPPORTED_PLATFORMS = listOf(
+    PlatformTemplate("TikTok", "https://www.tiktok.com/live") { u -> "https://www.tiktok.com/@${u.trimStart('@')}/live" },
+    PlatformTemplate("Twitch", "https://www.twitch.tv/directory/all") { u -> "https://www.twitch.tv/${u.trimStart('@')}" },
+    PlatformTemplate("Kick", "https://kick.com/browse") { u -> "https://kick.com/${u.trimStart('@')}" },
+    PlatformTemplate("YouTube", "https://www.youtube.com/live") { u -> "https://www.youtube.com/@${u.trimStart('@')}/live" },
+    PlatformTemplate("X (Twitter)", "https://x.com/explore") { u -> "https://x.com/${u.trimStart('@')}" },
+    PlatformTemplate("Rumble", "https://rumble.com/browse/live") { u -> "https://rumble.com/c/${u.trimStart('@')}/live" },
+    PlatformTemplate("Bigo Live", "https://www.bigo.tv/") { u -> "https://www.bigo.tv/${u.trimStart('@')}" },
+    PlatformTemplate("Trovo", "https://trovo.live/browse") { u -> "https://trovo.live/s/${u.trimStart('@')}" },
+    PlatformTemplate("Dailymotion", "https://www.dailymotion.com/live") { u -> "https://www.dailymotion.com/${u.trimStart('@')}" }
+)
+
+private fun looksLikePlainUsername(raw: String): Boolean {
+    val t = raw.trim()
+    if (t.isBlank()) return false
+    if (t.startsWith("http://", true) || t.startsWith("https://", true)) return false
+    if (t.contains(" ") || t.contains("/")) return false
+    if (t.startsWith("@")) return t.length > 1
+    return !t.contains(".")
+}
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf("")
@@ -168,6 +211,7 @@ class MainActivity : ComponentActivity() {
         if (perms.isNotEmpty()) permLauncher.launch(perms.toTypedArray())
     }
 }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StreamRecorderMainScreen(
@@ -198,6 +242,13 @@ fun StreamRecorderMainScreen(
     var showQualitySheet by remember { mutableStateOf(false) }
     var showDiscarded by remember { mutableStateOf(false) }
     var tikTokInfo by remember { mutableStateOf<TikTokResolveResult?>(null) }
+    var lastTikTokRetriedUrl by remember { mutableStateOf("") }
+
+    var pendingUsernameForPlatform by remember { mutableStateOf<String?>(null) }
+    var showExploreSheet by remember { mutableStateOf(false) }
+    var showBatchDialog by remember { mutableStateOf(false) }
+    var batchText by remember { mutableStateOf("") }
+    var isBatchRunning by remember { mutableStateOf(false) }
 
     var urlHistory by remember { mutableStateOf(StorageHelper.loadUrlHistory(context)) }
     var recHistory by remember { mutableStateOf(StorageHelper.loadRecordingHistory(context)) }
@@ -206,6 +257,10 @@ fun StreamRecorderMainScreen(
     var webViewVersion by remember { mutableIntStateOf(0) }
 
     val recState by RecordingService.state.collectAsState()
+    val recSessions by RecordingService.sessions.collectAsState()
+    val activeRecCount = recSessions.count { it.isRecording }
+
+    fun currentBrowserUa(): String? = webViewRef?.settings?.userAgentString?.takeIf { it.isNotBlank() }
 
     LaunchedEffect(Unit) {
         val ff = BinaryTools.isFfmpegAvailable(context)
@@ -245,6 +300,27 @@ fun StreamRecorderMainScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    fun startRecordingRequest(
+        stream: StreamQuality,
+        engine: RecordEngine = selectedRecordEngine,
+        forceAllowUnverified: Boolean = false,
+        rawValidationLog: String = ""
+    ) {
+        RecordingService.start(
+            context,
+            RecordingService.StartRequest(
+                stream = stream,
+                engine = engine,
+                startMode = selectedStartMode,
+                remuxToMp4 = settings.remuxToMp4,
+                maxRetries = settings.maxRetries,
+                forceAllowUnverified = forceAllowUnverified,
+                rawValidationLog = rawValidationLog
+            )
+        )
+        selectedTab = 1
+    }
+
     fun registerCandidate(
         rawUrl: String,
         source: StreamSource,
@@ -263,7 +339,8 @@ fun StreamRecorderMainScreen(
         if (!seenBaseKeys.add(keyBase)) return
 
         val page = activePageUrl.ifBlank { urlInput }
-        if (page.contains("tiktok.com", true)) return
+        val isTikTok = page.contains("tiktok.com", true)
+        val expectedTikTokUser = if (isTikTok) StreamSniffer.extractTikTokUser(page) else ""
 
         val candidate = StreamQuality(
             id = "${source.name}_${keyBase.hashCode()}",
@@ -275,7 +352,8 @@ fun StreamRecorderMainScreen(
             source = source,
             headers = headers,
             titleHint = titleHint.ifBlank { activePageTitle },
-            channelHint = StorageHelper.inferChannelFromUrl(page),
+            channelHint = expectedTikTokUser.ifBlank { StorageHelper.inferChannelFromUrl(page) },
+            expectedUser = expectedTikTokUser,
             isPlayingOnPage = isPlaying,
             screenAreaPx = areaPx,
             durationHintSec = durationSec
@@ -284,23 +362,53 @@ fun StreamRecorderMainScreen(
         scope.launch {
             when (val res = LiveValidator.validateCandidate(candidate)) {
                 is ValidationOutcome.Discarded -> {
-                    discardedCandidates.add(0, res.item)
-                    detectorLogs.add(0, res.logLine)
-                    if (detectorLogs.size > 40) detectorLogs.removeAt(detectorLogs.lastIndex)
+                    val urlIsDirectStream = candidate.format == StreamFormat.FLV || candidate.format == StreamFormat.HLS
+                    val hardNoise = StreamSniffer.rejectReasonForUrl(clean) != null
+                    if (isTikTok && urlIsDirectStream && !hardNoise) {
+                        // Nunca bloquear un .m3u8/.flv detectado en WebView de TikTok
+                        val fallback = candidate.copy(
+                            label = if (candidate.format == StreamFormat.FLV) "WebView FLV" else "WebView HLS",
+                            domain = try { Uri.parse(clean).host.orEmpty() } catch (_: Exception) { "" },
+                            isLive = false,
+                            score = if (isPlaying) 60 else 30,
+                            validationReason = "Aviso WebView: detectado pero sin validar (${res.item.reason})"
+                        )
+                        detectorLogs.add(0, "AVISO TikTok WebView [${fallback.domain}]: ${res.item.reason}")
+                        if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
+                        if (validatedLive.value == null) {
+                            validatedLive.value = fallback
+                            validatedVariants.clear()
+                            validatedVariants.add(fallback)
+                            statusBanner = "Aviso: stream detectado en WebView (${fallback.domain})"
+                        }
+                    } else {
+                        discardedCandidates.add(0, res.item)
+                        detectorLogs.add(0, res.logLine)
+                        if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
+                    }
                 }
                 is ValidationOutcome.Validated -> {
                     detectorLogs.add(0, res.logLine)
-                    if (detectorLogs.size > 40) detectorLogs.removeAt(detectorLogs.lastIndex)
+                    if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
                     val cur = validatedLive.value
-                    if (cur == null || res.live.score >= cur.score) {
-                        validatedLive.value = res.live
+                    val enrichedLive = if (isTikTok && expectedTikTokUser.isNotBlank()) {
+                        res.live.copy(expectedUser = expectedTikTokUser)
+                    } else res.live
+                    if (cur == null || enrichedLive.score >= cur.score) {
+                        validatedLive.value = enrichedLive
                         validatedVariants.clear()
-                        validatedVariants.addAll(res.variants)
-                        statusBanner = "Live detectado: ${res.live.displayQuality} (${res.live.domain})"
+                        validatedVariants.addAll(res.variants.map {
+                            if (isTikTok && expectedTikTokUser.isNotBlank()) it.copy(expectedUser = expectedTikTokUser) else it
+                        })
+                        statusBanner = if (isTikTok && tikTokInfo?.ok == false) {
+                            "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
+                        } else {
+                            "Live detectado: ${enrichedLive.displayQuality} (${enrichedLive.domain})"
+                        }
                     } else {
                         discardedCandidates.add(
                             0,
-                            DiscardedCandidate(keyBase, clean, res.live.domain, "Menor puntaje (${res.live.score} < ${cur.score})")
+                            DiscardedCandidate(keyBase, clean, enrichedLive.domain, "Menor puntaje (${enrichedLive.score} < ${cur.score})")
                         )
                     }
                     if (page.startsWith("http")) {
@@ -315,11 +423,63 @@ fun StreamRecorderMainScreen(
         }
     }
 
+    fun runTikTokVerify(normalized: String, isRetry: Boolean = false) {
+        scope.launch {
+            val headers = StreamSniffer.buildHeaders(normalized, customUserAgent = currentBrowserUa())
+            if (isRetry) {
+                detectorLogs.add("Reintentando room_id/is_live con cookies y User-Agent del WebView...")
+            }
+            val r = PythonBridge.resolveTikTokWithYtDlp(context, normalized, headers)
+            tikTokInfo = r
+            r.steps.forEach { detectorLogs.add(it) }
+            if (r.rawResponse.isNotBlank()) detectorLogs.add("RAW TikTok: ${r.rawResponse.take(500)}")
+
+            if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
+                val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
+                val item = StreamQuality(
+                    id = "TT_${r.roomId}",
+                    url = r.m3u8Url,
+                    pageUrl = normalized,
+                    label = r.qualityLabel,
+                    resolution = r.resolution,
+                    bitrateKbps = r.bitrateKbps,
+                    format = if (fmt == StreamFormat.HTTP) StreamFormat.HLS else fmt,
+                    source = StreamSource.YT_DLP,
+                    headers = r.headers,
+                    titleHint = r.title,
+                    channelHint = r.resolvedUser,
+                    domain = Uri.parse(r.m3u8Url).host.orEmpty(),
+                    isLive = true,
+                    roomId = r.roomId,
+                    expectedUser = r.expectedUser,
+                    resolvedUser = r.resolvedUser,
+                    validationReason = "TikTok verificado: @${r.resolvedUser} room_id=${r.roomId}"
+                )
+                validatedLive.value = item
+                validatedVariants.clear()
+                validatedVariants.add(item)
+                statusBanner = "Live detectado: @${r.resolvedUser} • ${r.qualityLabel}"
+            } else if (validatedLive.value != null) {
+                statusBanner = "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
+            } else if (r.status == "UNVERIFIED") {
+                statusBanner = "No pude verificar con yt-dlp; sigue reproduciendo o pulsa 'Grabar de todas formas'"
+            } else {
+                statusBanner = r.rejectReason.ifBlank { "No pude verificar el live" }
+            }
+            isAnalyzing = false
+        }
+    }
+
     fun analyzeUrl(target: String, engine: ExtractEngine = selectedExtractEngine) {
-        val normalized = if (target.startsWith("http://") || target.startsWith("https://")) {
-            target.trim()
+        val rawTrimmed = target.trim()
+        if (looksLikePlainUsername(rawTrimmed)) {
+            pendingUsernameForPlatform = rawTrimmed.trimStart('@')
+            return
+        }
+        val normalized = if (rawTrimmed.startsWith("http://", true) || rawTrimmed.startsWith("https://", true)) {
+            rawTrimmed
         } else {
-            "https://${target.trim()}"
+            "https://$rawTrimmed"
         }
         urlInput = normalized
         activePageUrl = normalized
@@ -329,66 +489,48 @@ fun StreamRecorderMainScreen(
         detectorLogs.clear()
         seenBaseKeys.clear()
         tikTokInfo = null
+        lastTikTokRetriedUrl = ""
         selectedTab = 0
         isAnalyzing = true
 
-                if (normalized.contains("tiktok.com", true)) {
+        if (normalized.contains("tiktok.com", true)) {
             statusBanner = "Cargando TikTok en WebView y verificando con yt-dlp..."
             webViewRef?.loadUrl(normalized)
-            scope.launch {
-                val headers = StreamSniffer.buildHeaders(normalized)
-                val r = PythonBridge.resolveTikTokWithYtDlp(context, normalized, headers)
-                tikTokInfo = r
-                r.steps.forEach { detectorLogs.add(it) }
-                if (r.rawResponse.isNotBlank()) detectorLogs.add("RAW TikTok: ${r.rawResponse.take(350)}")
-
-                if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
-                    val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
-                    val item = StreamQuality(
-                        id = "TT_${r.roomId}",
-                        url = r.m3u8Url,
-                        pageUrl = normalized,
-                        label = r.qualityLabel,
-                        resolution = r.resolution,
-                        bitrateKbps = r.bitrateKbps,
-                        format = if (fmt == StreamFormat.HTTP) StreamFormat.HLS else fmt,
-                        source = StreamSource.YT_DLP,
-                        headers = r.headers,
-                        titleHint = r.title,
-                        channelHint = r.resolvedUser,
-                        domain = Uri.parse(r.m3u8Url).host.orEmpty(),
-                        isLive = true,
-                        roomId = r.roomId,
-                        expectedUser = r.expectedUser,
-                        resolvedUser = r.resolvedUser,
-                        validationReason = "TikTok verificado: @${r.resolvedUser} room_id=${r.roomId}"
-                    )
-                    validatedLive.value = item
-                    validatedVariants.add(item)
-                    statusBanner = "Live detectado: @${r.resolvedUser} • ${r.qualityLabel}"
-                } else if (validatedLive.value != null && r.status != "REDIRECT_MISMATCH") {
-                    statusBanner = "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
-                } else if (r.status == "UNVERIFIED") {
-                    statusBanner = "No pude verificar con yt-dlp; sigue reproduciendo o pulsa 'Grabar de todas formas'"
-                } else {
-                    statusBanner = r.rejectReason.ifBlank { "No pude verificar el live" }
-                }
-                isAnalyzing = false
-            }
+            runTikTokVerify(normalized, isRetry = false)
             return
-                }
-        statusBanner = "Aún no se detectó el live, sigue reproduciendo"
+        }
+
+        statusBanner = "Analizando con ${if (engine == ExtractEngine.AUTO) "WebView + yt-dlp" else engine.label}..."
         if (engine == ExtractEngine.AUTO || engine == ExtractEngine.WEBVIEW) {
             webViewRef?.loadUrl(normalized)
         }
         scope.launch {
-            val headers = StreamSniffer.buildHeaders(normalized)
+            val headers = StreamSniffer.buildHeaders(normalized, customUserAgent = currentBrowserUa())
             if (engine == ExtractEngine.STREAMLINK) {
                 val sl = PythonBridge.extractWithStreamlink(context, normalized, headers)
-                sl.firstOrNull()?.let { validatedLive.value = it; validatedVariants.addAll(sl) }
-            } else if (engine == ExtractEngine.YT_DLP) {
+                if (sl.isNotEmpty()) {
+                    validatedLive.value = sl.first()
+                    validatedVariants.clear()
+                    validatedVariants.addAll(sl)
+                    statusBanner = "Streamlink detectó ${sl.size} calidades"
+                } else {
+                    statusBanner = "Streamlink no encontró streams"
+                }
+            } else if (engine == ExtractEngine.YT_DLP || engine == ExtractEngine.AUTO) {
                 val yt = PythonBridge.extractWithYtDlp(context, normalized, headers)
-                yt.firstOrNull()?.let { validatedLive.value = it; validatedVariants.addAll(yt) }
+                if (yt.isNotEmpty()) {
+                    val cur = validatedLive.value
+                    if (cur == null || engine == ExtractEngine.YT_DLP) {
+                        validatedLive.value = yt.first()
+                        validatedVariants.clear()
+                        validatedVariants.addAll(yt)
+                        statusBanner = "yt-dlp detectó ${yt.size} calidades (${yt.first().displayQuality})"
+                    } else {
+                        detectorLogs.add("yt-dlp también encontró ${yt.size} calidades")
+                    }
+                } else if (engine == ExtractEngine.YT_DLP) {
+                    statusBanner = "yt-dlp no encontró streams en esta URL"
+                }
             }
             StorageHelper.addUrlHistory(
                 context,
@@ -399,13 +541,106 @@ fun StreamRecorderMainScreen(
         }
     }
 
+    fun startBatchUrls(rawLines: String) {
+        val entries = rawLines.lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .map { line ->
+                when {
+                    line.startsWith("http://", true) || line.startsWith("https://", true) -> line
+                    line.startsWith("@") -> "https://www.tiktok.com/$line/live"
+                    !line.contains(".") -> "https://www.tiktok.com/@$line/live"
+                    else -> "https://$line"
+                }
+            }
+            .distinct()
+        if (entries.isEmpty()) return
+
+        isBatchRunning = true
+        showBatchDialog = false
+        selectedTab = 1
+        Toast.makeText(context, "Iniciando ${entries.size} grabaciones...", Toast.LENGTH_SHORT).show()
+
+        scope.launch {
+            val ua = currentBrowserUa()
+            var startedCount = 0
+            for (u in entries) {
+                val headers = StreamSniffer.buildHeaders(u, customUserAgent = ua)
+                val stream = if (u.contains("tiktok.com", true)) {
+                    val r = PythonBridge.resolveTikTokWithYtDlp(context, u, headers)
+                    if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
+                        StreamQuality(
+                            id = "TT_${r.roomId}",
+                            url = r.m3u8Url,
+                            pageUrl = u,
+                            label = r.qualityLabel,
+                            resolution = r.resolution,
+                            bitrateKbps = r.bitrateKbps,
+                            format = ManifestParser.detectFormatFromUrl(r.m3u8Url).let { if (it == StreamFormat.HTTP) StreamFormat.HLS else it },
+                            source = StreamSource.YT_DLP,
+                            headers = r.headers,
+                            titleHint = r.title,
+                            channelHint = r.resolvedUser,
+                            isLive = true,
+                            roomId = r.roomId,
+                            expectedUser = r.expectedUser,
+                            resolvedUser = r.resolvedUser
+                        )
+                    } else {
+                        StreamQuality(
+                            id = "TT_BATCH_${u.hashCode()}",
+                            url = u,
+                            pageUrl = u,
+                            label = "Best",
+                            format = StreamFormat.HLS,
+                            source = StreamSource.YT_DLP,
+                            headers = headers,
+                            channelHint = StreamSniffer.extractTikTokUser(u),
+                            expectedUser = StreamSniffer.extractTikTokUser(u),
+                            resolvedUser = r.resolvedUser,
+                            isLive = false
+                        )
+                    }
+                } else {
+                    val found = PythonBridge.extractWithYtDlp(context, u, headers)
+                    found.firstOrNull() ?: StreamQuality(
+                        id = "YT_BATCH_${u.hashCode()}",
+                        url = u,
+                        pageUrl = u,
+                        label = "Best",
+                        format = StreamFormat.HLS,
+                        source = StreamSource.YT_DLP,
+                        headers = headers,
+                        channelHint = StorageHelper.inferChannelFromUrl(u),
+                        isLive = true
+                    )
+                }
+                RecordingService.start(
+                    context,
+                    RecordingService.StartRequest(
+                        stream = stream,
+                        engine = if (selectedRecordEngine == RecordEngine.AUTO) RecordEngine.YT_DLP else selectedRecordEngine,
+                        startMode = selectedStartMode,
+                        remuxToMp4 = settings.remuxToMp4,
+                        maxRetries = settings.maxRetries,
+                        forceAllowUnverified = true
+                    )
+                )
+                startedCount++
+            }
+            isBatchRunning = false
+            Toast.makeText(context, "$startedCount grabaciones enviadas a cola", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     LaunchedEffect(incomingUrl) {
         if (incomingUrl.isNotBlank()) {
             analyzeUrl(incomingUrl)
             onIncomingUrlConsumed()
         }
     }
-        Scaffold(
+
+    Scaffold(
         containerColor = AppDarkColors.background,
         bottomBar = {
             NavigationBar(containerColor = AppDarkColors.surface) {
@@ -422,10 +657,10 @@ fun StreamRecorderMainScreen(
                         Icon(
                             Icons.Default.FiberManualRecord,
                             null,
-                            tint = if (recState.isRecording) ComposeColor(0xFFE53935) else ComposeColor.Unspecified
+                            tint = if (activeRecCount > 0 || recState.isRecording) ComposeColor(0xFFE53935) else ComposeColor.Unspecified
                         )
                     },
-                    label = { Text("Grabando") }
+                    label = { Text(if (activeRecCount > 1) "Grabando ($activeRecCount)" else "Grabando") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
@@ -464,10 +699,10 @@ fun StreamRecorderMainScreen(
                             value = urlInput,
                             onValueChange = { urlInput = it },
                             singleLine = true,
-                            placeholder = { Text("Pega URL de Twitch, Kick, TikTok, X, YouTube…") },
+                            placeholder = { Text("Pega enlace o @usuario…") },
                             modifier = Modifier.weight(1f)
                         )
-                        Spacer(Modifier.width(6.dp))
+                        Spacer(Modifier.width(4.dp))
                         IconButton(onClick = { analyzeUrl(urlInput) }) {
                             if (isAnalyzing) {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -483,9 +718,21 @@ fun StreamRecorderMainScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        AssistChip(
+                            onClick = { showExploreSheet = true },
+                            leadingIcon = { Icon(Icons.Default.Explore, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Explorar", fontSize = 11.sp) }
+                        )
+                        AssistChip(
+                            onClick = { showBatchDialog = true },
+                            leadingIcon = { Icon(Icons.Default.PlaylistAdd, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("+ Varias", fontSize = 11.sp) }
+                        )
                         ExtractEngine.entries.forEach { eng ->
                             FilterChip(
                                 selected = selectedExtractEngine == eng,
@@ -501,10 +748,11 @@ fun StreamRecorderMainScreen(
                     }
 
                     if (statusBanner.isNotBlank()) {
+                        val isWarn = statusBanner.startsWith("Aviso") || statusBanner.startsWith("No pude")
                         Text(
                             text = statusBanner,
                             fontSize = 11.sp,
-                            color = ComposeColor(0xFFB0B8C8),
+                            color = if (isWarn) ComposeColor(0xFFFFD54F) else ComposeColor(0xFFB0B8C8),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
@@ -528,12 +776,29 @@ fun StreamRecorderMainScreen(
                                             activePageTitle = t
                                             urlInput = u
                                         },
+                                        onPageLoaded = { loadedUrl ->
+                                            if (loadedUrl.contains("tiktok.com/@", true) &&
+                                                tikTokInfo != null &&
+                                                tikTokInfo?.ok == false &&
+                                                lastTikTokRetriedUrl != loadedUrl
+                                            ) {
+                                                lastTikTokRetriedUrl = loadedUrl
+                                                runTikTokVerify(loadedUrl, isRetry = true)
+                                            }
+                                        },
                                         onNetworkStream = { streamUrl, reqHeaders ->
-                                            val hdrs = StreamSniffer.buildHeaders(activePageUrl.ifBlank { urlInput }, reqHeaders)
+                                            val hdrs = StreamSniffer.buildHeaders(
+                                                activePageUrl.ifBlank { urlInput },
+                                                reqHeaders,
+                                                customUserAgent = currentBrowserUa()
+                                            )
                                             registerCandidate(streamUrl, StreamSource.WEBVIEW, hdrs, activePageTitle)
                                         },
                                         onJsStream = { streamUrl, _, title, isPlaying, w, h, area, dur ->
-                                            val hdrs = StreamSniffer.buildHeaders(activePageUrl.ifBlank { urlInput })
+                                            val hdrs = StreamSniffer.buildHeaders(
+                                                activePageUrl.ifBlank { urlInput },
+                                                customUserAgent = currentBrowserUa()
+                                            )
                                             registerCandidate(streamUrl, StreamSource.JS_JSON, hdrs, title, isPlaying, w, h, area, dur)
                                         },
                                         onRendererDied = {
@@ -552,18 +817,30 @@ fun StreamRecorderMainScreen(
                         }
 
                         if (selectedTab == 0 && (validatedLive.value != null || discardedCandidates.isNotEmpty() || tikTokInfo != null)) {
+                            val fabHasLive = validatedLive.value != null
+                            val ttWarn = tikTokInfo != null && tikTokInfo?.ok == false
+                            val fabColor = when {
+                                fabHasLive && ttWarn -> ComposeColor(0xFFF9A825)
+                                fabHasLive -> ComposeColor(0xFFE53935)
+                                ttWarn -> ComposeColor(0xFF7A5F1A)
+                                else -> ComposeColor(0xFF424756)
+                            }
                             ExtendedFloatingActionButton(
                                 onClick = { showQualitySheet = true },
-                                containerColor = if (validatedLive.value != null) ComposeColor(0xFFE53935) else ComposeColor(0xFF424756),
-                                contentColor = ComposeColor.White,
+                                containerColor = fabColor,
+                                contentColor = if (fabHasLive && ttWarn) ComposeColor.Black else ComposeColor.White,
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
                                     .padding(16.dp),
                                 icon = { Icon(Icons.Default.FiberManualRecord, null) },
                                 text = {
                                     Text(
-                                        if (validatedLive.value != null) "Live detectado"
-                                        else "Aún sin live (${discardedCandidates.size} desc.)",
+                                        when {
+                                            fabHasLive && ttWarn -> "Live (aviso)"
+                                            fabHasLive -> "Live detectado"
+                                            tikTokInfo != null -> "Revisar aviso"
+                                            else -> "Aún sin live (${discardedCandidates.size} desc.)"
+                                        },
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -572,13 +849,28 @@ fun StreamRecorderMainScreen(
                     }
                 }
             }
-                        when (selectedTab) {
+
+            when (selectedTab) {
                 1 -> RecordingTab(
                     state = recState,
+                    sessions = recSessions,
                     tools = tools,
-                    onPause = { RecordingService.pause(context) },
-                    onResume = { RecordingService.resume(context) },
-                    onStop = { RecordingService.stop(context) },
+                    onSelectSession = { RecordingService.selectSession(it) },
+                    onAddBatch = { showBatchDialog = true },
+                    onPause = { RecordingService.pause(context, recState.sessionId) },
+                    onResume = { RecordingService.resume(context, recState.sessionId) },
+                    onStop = { RecordingService.stop(context, recState.sessionId) },
+                    onClearLogs = { RecordingService.clearLogs(recState.sessionId) },
+                    onCopyLogs = {
+                        val text = recState.logs.joinToString("\n")
+                        if (text.isNotBlank()) {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cb.setPrimaryClip(ClipData.newPlainText("StreamRecorder log", text))
+                            Toast.makeText(context, "Log copiado", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "No hay log para copiar", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onOpenLast = { openUri(context, recState.lastSavedUri) }
                 )
                 2 -> HistoryTab(
@@ -603,6 +895,129 @@ fun StreamRecorderMainScreen(
         }
     }
 
+    pendingUsernameForPlatform?.let { uname ->
+        AlertDialog(
+            onDismissRequest = { pendingUsernameForPlatform = null },
+            title = { Text("¿Qué plataforma es @$uname?") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Elige la plataforma para abrir su en vivo:", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
+                    SUPPORTED_PLATFORMS.forEach { p ->
+                        OutlinedButton(
+                            onClick = {
+                                pendingUsernameForPlatform = null
+                                analyzeUrl(p.buildLiveUrl(uname))
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(p.name)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pendingUsernameForPlatform = null }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    if (showExploreSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showExploreSheet = false },
+            sheetState = sheetState,
+            containerColor = AppDarkColors.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Explorar en vivos", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Abre el directorio de directos o pega un enlace compatible con yt-dlp:", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(320.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(SUPPORTED_PLATFORMS) { p ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = AppDarkColors.surfaceVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showExploreSheet = false
+                                    selectedTab = 0
+                                    urlInput = p.exploreUrl
+                                    activePageUrl = p.exploreUrl
+                                    webViewRef?.loadUrl(p.exploreUrl)
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Public, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(p.name, fontWeight = FontWeight.SemiBold)
+                                    Text(p.exploreUrl, fontSize = 11.sp, color = ComposeColor(0xFF9AA4B2), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    }
+
+    if (showBatchDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isBatchRunning) showBatchDialog = false },
+            title = { Text("Añadir varias grabaciones") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Pega una URL o @usuario por línea (TikTok, Twitch, Kick, YouTube y sitios de yt-dlp):",
+                        fontSize = 12.sp,
+                        color = ComposeColor(0xFFB0B8C8)
+                    )
+                    OutlinedTextField(
+                        value = batchText,
+                        onValueChange = { batchText = it },
+                        minLines = 5,
+                        maxLines = 10,
+                        placeholder = { Text("https://www.twitch.tv/canal\nhttps://www.tiktok.com/@user/live\nhttps://kick.com/canal") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { startBatchUrls(batchText) },
+                    enabled = batchText.isNotBlank() && !isBatchRunning
+                ) {
+                    Text("Grabar todas")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
     if (showQualitySheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -614,6 +1029,7 @@ fun StreamRecorderMainScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .verticalScroll(rememberScrollState())
             ) {
                 Text("Resultado de validación", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
@@ -651,9 +1067,9 @@ fun StreamRecorderMainScreen(
 
                 Spacer(Modifier.height(8.dp))
 
-                                tikTokInfo?.let { tt ->
+                tikTokInfo?.let { tt ->
                     val hasWebViewStream = validatedLive.value != null
-                    val isHardBlock = tt.status == "REDIRECT_MISMATCH" || (tt.status == "OFFLINE" && !hasWebViewStream)
+                    val isHardBlock = tt.status == "OFFLINE" && !hasWebViewStream
                     val cardBg = when {
                         tt.ok -> ComposeColor(0xFF1A2E25)
                         isHardBlock -> ComposeColor(0xFF3A1E24)
@@ -669,9 +1085,9 @@ fun StreamRecorderMainScreen(
                             Text(
                                 when {
                                     tt.ok -> "TikTok verificado"
+                                    hasWebViewStream -> "Aviso: validación fallida, pero WebView detectó stream"
+                                    tt.status == "OFFLINE" -> "Usuario offline"
                                     tt.status == "REDIRECT_MISMATCH" -> "TikTok redirigió a otro live"
-                                    tt.status == "OFFLINE" && !hasWebViewStream -> "Usuario offline"
-                                    hasWebViewStream -> "Aviso: stream detectado en WebView"
                                     else -> "No pude verificar el live"
                                 },
                                 fontWeight = FontWeight.Bold,
@@ -681,8 +1097,18 @@ fun StreamRecorderMainScreen(
                             Text("room_id: ${tt.roomId.ifBlank { "-" }} • is_live=${tt.isLive} • Calidad: ${tt.qualityLabel.ifBlank { "-" }}", fontSize = 11.sp)
                             if (!tt.ok) {
                                 Text(tt.rejectReason.ifBlank { "Respuesta vacía de yt-dlp" }, fontSize = 11.sp, color = accent)
+                                if (tt.rawResponse.isNotBlank()) {
+                                    Text(
+                                        "RAW: ${tt.rawResponse.take(220)}",
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = ComposeColor(0xFFC5CDD9),
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
-                            if (!tt.ok && tt.status != "REDIRECT_MISMATCH") {
+                            if (!tt.ok && (hasWebViewStream || tt.status != "REDIRECT_MISMATCH")) {
                                 Spacer(Modifier.height(4.dp))
                                 Button(
                                     onClick = {
@@ -694,25 +1120,19 @@ fun StreamRecorderMainScreen(
                                             label = "Best",
                                             format = StreamFormat.HLS,
                                             source = StreamSource.YT_DLP,
-                                            headers = StreamSniffer.buildHeaders(tt.inputUrl),
+                                            headers = StreamSniffer.buildHeaders(tt.inputUrl, customUserAgent = currentBrowserUa()),
                                             channelHint = tt.expectedUser,
                                             expectedUser = tt.expectedUser,
                                             resolvedUser = tt.resolvedUser,
                                             isLive = false
                                         )
                                         val eng = if (validatedLive.value != null) selectedRecordEngine else RecordEngine.YT_DLP
-                                        RecordingService.start(
-                                            context,
-                                            RecordingService.StartRequest(
-                                                stream = overrideStream,
-                                                engine = eng,
-                                                startMode = selectedStartMode,
-                                                remuxToMp4 = settings.remuxToMp4,
-                                                maxRetries = settings.maxRetries,
-                                                forceAllowUnverified = true
-                                            )
+                                        startRecordingRequest(
+                                            stream = overrideStream,
+                                            engine = eng,
+                                            forceAllowUnverified = true,
+                                            rawValidationLog = tt.rawResponse
                                         )
-                                        selectedTab = 1
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFFF9A825), contentColor = ComposeColor.Black),
                                     modifier = Modifier.fillMaxWidth()
@@ -723,7 +1143,7 @@ fun StreamRecorderMainScreen(
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                                }
+                }
 
                 val mainLive = validatedLive.value
                 if (mainLive == null) {
@@ -733,23 +1153,19 @@ fun StreamRecorderMainScreen(
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
+                    val forceMain = tikTokInfo != null && tikTokInfo?.ok == false
                     Card(
                         colors = CardDefaults.cardColors(containerColor = AppDarkColors.surfaceVariant),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
                                 showQualitySheet = false
-                                RecordingService.start(
-                                    context,
-                                    RecordingService.StartRequest(
-                                        stream = mainLive,
-                                        engine = selectedRecordEngine,
-                                        startMode = selectedStartMode,
-                                        remuxToMp4 = settings.remuxToMp4,
-                                        maxRetries = settings.maxRetries
-                                    )
+                                startRecordingRequest(
+                                    stream = mainLive,
+                                    engine = selectedRecordEngine,
+                                    forceAllowUnverified = forceMain,
+                                    rawValidationLog = if (forceMain) tikTokInfo?.rawResponse.orEmpty() else ""
                                 )
-                                selectedTab = 1
                             }
                     ) {
                         Row(
@@ -760,7 +1176,11 @@ fun StreamRecorderMainScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("Live detectado — ${mainLive.displayQuality}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                Text("${mainLive.domain} • ${mainLive.format.name} • score=${mainLive.score}", fontSize = 11.sp, color = ComposeColor(0xFF81C784))
+                                Text(
+                                    "${mainLive.domain} • ${mainLive.format.name} • ${mainLive.source.label}",
+                                    fontSize = 11.sp,
+                                    color = if (forceMain) ComposeColor(0xFFFFD54F) else ComposeColor(0xFF81C784)
+                                )
                                 if (mainLive.validationReason.isNotBlank()) {
                                     Text(mainLive.validationReason, fontSize = 10.sp, color = ComposeColor(0xFFB0B8C8))
                                 }
@@ -768,11 +1188,33 @@ fun StreamRecorderMainScreen(
                             Icon(Icons.Default.FiberManualRecord, null, tint = ComposeColor(0xFFE53935))
                         }
                     }
+
+                    if (validatedVariants.size > 1) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Otras calidades (${validatedVariants.size}):", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            validatedVariants.take(8).forEach { variant ->
+                                OutlinedButton(
+                                    onClick = {
+                                        showQualitySheet = false
+                                        startRecordingRequest(
+                                            stream = variant,
+                                            engine = selectedRecordEngine,
+                                            forceAllowUnverified = forceMain
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("${variant.displayQuality} (${variant.format.name})", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "${if (showDiscarded) "▼" else "▶"} Descartados (${discardedCandidates.size})",
+                    "${if (showDiscarded) "▼" else "▶"} Descartados / Log de detección (${discardedCandidates.size})",
                     fontSize = 12.sp,
                     color = ComposeColor(0xFF9AA4B2),
                     modifier = Modifier
@@ -789,7 +1231,7 @@ fun StreamRecorderMainScreen(
                         items(discardedCandidates) { d ->
                             Text("[${d.domain}] ${d.reason}", fontSize = 10.sp, color = ComposeColor(0xFF9AA4B2))
                         }
-                        items(detectorLogs.take(15)) { l ->
+                        items(detectorLogs.take(25)) { l ->
                             Text(l, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = ComposeColor(0xFF7D8798))
                         }
                     }
@@ -799,10 +1241,12 @@ fun StreamRecorderMainScreen(
         }
     }
 }
+
 @SuppressLint("SetJavaScriptEnabled")
 private fun createConfiguredWebView(
-    ctx: android.content.Context,
+    ctx: Context,
     onPageChanged: (String, String) -> Unit,
+    onPageLoaded: (String) -> Unit,
     onNetworkStream: (String, Map<String, String>) -> Unit,
     onJsStream: (String, String, String, Boolean, Int, Int, Long, Double) -> Unit,
     onRendererDied: () -> Unit
@@ -849,7 +1293,10 @@ private fun createConfiguredWebView(
 
     wv.webViewClient = object : WebViewClient() {
         override fun onPageFinished(view: WebView?, url: String?) {
-            if (!url.isNullOrBlank()) onPageChanged(url, view?.title.orEmpty())
+            if (!url.isNullOrBlank()) {
+                onPageChanged(url, view?.title.orEmpty())
+                onPageLoaded(url)
+            }
             view?.evaluateJavascript(StreamSniffer.INJECTED_SNIFFER_JS, null)
         }
 
@@ -887,12 +1334,28 @@ private fun createConfiguredWebView(
 @Composable
 private fun RecordingTab(
     state: RecordingUiState,
+    sessions: List<RecordingUiState>,
     tools: ToolAvailability,
+    onSelectSession: (String) -> Unit,
+    onAddBatch: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStop: () -> Unit,
+    onClearLogs: () -> Unit,
+    onCopyLogs: () -> Unit,
     onOpenLast: () -> Unit
 ) {
+    val logListState = rememberLazyListState()
+    val errorNotInTail = state.lastError.isNotBlank() &&
+        (state.logs.lastOrNull()?.contains(state.lastError) != true)
+    val totalLogItems = state.logs.size + if (errorNotInTail) 1 else 0
+
+    LaunchedEffect(state.sessionId, totalLogItems) {
+        if (totalLogItems > 0) {
+            logListState.animateScrollToItem(totalLogItems - 1)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -900,7 +1363,18 @@ private fun RecordingTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text("Grabación en vivo", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Grabación en vivo", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            AssistChip(
+                onClick = onAddBatch,
+                leadingIcon = { Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Añadir varias", fontSize = 11.sp) }
+            )
+        }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ToolBadge("FFmpeg", tools.ffmpeg)
@@ -909,11 +1383,40 @@ private fun RecordingTab(
             ToolBadge("Streamlink", tools.streamlink)
         }
 
+        if (sessions.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                sessions.forEach { s ->
+                    val prefix = when {
+                        s.isRecording && !s.isPaused -> "● "
+                        s.isPaused -> "❚❚ "
+                        s.lastError.isNotBlank() -> "✗ "
+                        else -> "✓ "
+                    }
+                    FilterChip(
+                        selected = s.sessionId == state.sessionId,
+                        onClick = { onSelectSession(s.sessionId) },
+                        label = {
+                            Text(
+                                "$prefix${s.channelName.ifBlank { s.sessionId.take(6) }}",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                    )
+                }
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = AppDarkColors.surface),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     state.statusText,
                     fontWeight = FontWeight.Bold,
@@ -942,7 +1445,7 @@ private fun RecordingTab(
                     )
                 }
 
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     MetricBox("Tiempo", StorageHelper.formatDuration(state.elapsedSeconds))
                     MetricBox("Tamaño", StorageHelper.formatBytes(state.bytesDownloaded))
@@ -954,7 +1457,7 @@ private fun RecordingTab(
                     MetricBox("Estado", if (state.isRemuxing) "Remux" else if (state.isRecording) "Activo" else "Listo")
                 }
 
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 if (state.isRecording) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -985,25 +1488,87 @@ private fun RecordingTab(
             }
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "Log de esta grabación (${totalLogItems})",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = ComposeColor(0xFFB0B8C8)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onCopyLogs,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copiar log", fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = onClearLogs,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Limpiar", fontSize = 11.sp)
+                }
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = ComposeColor(0xFF12141A)),
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            LazyColumn(modifier = Modifier.padding(10.dp)) {
-                items(state.logs) { line ->
-                    Text(
-                        line,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        color = ComposeColor(0xFFC5CDD9)
-                    )
+            if (totalLogItems == 0) {
+                Box(modifier = Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+                    Text("Sin registros en esta grabación", fontSize = 12.sp, color = ComposeColor(0xFF6B7382))
+                }
+            } else {
+                LazyColumn(
+                    state = logListState,
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    items(state.logs) { line ->
+                        val isError = line.startsWith("ERROR:", true) || line.contains("DAÑADA", true) || line.startsWith("ABORTADO", true)
+                        val isWarn = line.startsWith("AVISO", true) || line.contains("UNVERIFIED", true)
+                        val isHeader = line.startsWith("=== ") && line.endsWith(" ===")
+                        Text(
+                            line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = if (isError || isHeader) FontWeight.Bold else FontWeight.Normal,
+                            color = when {
+                                isError -> ComposeColor(0xFFFF5252)
+                                isWarn -> ComposeColor(0xFFFFD54F)
+                                isHeader -> ComposeColor(0xFF64B5F6)
+                                else -> ComposeColor(0xFFC5CDD9)
+                            }
+                        )
+                    }
+                    if (errorNotInTail) {
+                        item {
+                            Text(
+                                "ERROR: ${state.lastError}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ComposeColor(0xFFFF5252)
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
+
 @Composable
 private fun ToolBadge(name: String, ok: Boolean) {
     val bg = if (ok) ComposeColor(0xFF1E3A2F) else ComposeColor(0xFF3A1E24)
@@ -1142,7 +1707,8 @@ private fun SettingsTab(
         modifier = Modifier
             .fillMaxSize()
             .background(AppDarkColors.background)
-            .padding(16.dp),
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Ajustes y motores", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -1183,7 +1749,10 @@ private fun SettingsTab(
                 }
 
                 Text("Motor extractor por defecto", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     ExtractEngine.entries.forEach { eng ->
                         FilterChip(
                             selected = settings.defaultExtractEngine == eng,
@@ -1219,7 +1788,7 @@ private fun SettingsTab(
     }
 }
 
-private fun openUri(context: android.content.Context, uriStr: String) {
+private fun openUri(context: Context, uriStr: String) {
     if (uriStr.isBlank()) return
     try {
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1231,7 +1800,7 @@ private fun openUri(context: android.content.Context, uriStr: String) {
     }
 }
 
-private fun shareUri(context: android.content.Context, uriStr: String, name: String) {
+private fun shareUri(context: Context, uriStr: String, name: String) {
     if (uriStr.isBlank()) return
     try {
         val intent = Intent(Intent.ACTION_SEND).apply {

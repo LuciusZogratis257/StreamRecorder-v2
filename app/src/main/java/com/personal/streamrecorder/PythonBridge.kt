@@ -30,7 +30,32 @@ object PythonBridge {
         }
     }
 
-                            TikTokResolveResult(
+    suspend fun resolveTikTokWithYtDlp(
+        context: Context,
+        url: String,
+        headers: Map<String, String>
+    ): TikTokResolveResult = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val py = ensureStarted(context)
+            val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
+            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
+            val raw = py.getModule("extractor_bridge")
+                .callAttr("resolve_tiktok_live", url, JSONObject(headers).toString(), cookieFile, ffPath)
+                .toString()
+            val o = JSONObject(raw)
+            val hdrMap = mutableMapOf<String, String>()
+            val hdrObj = o.optJSONObject("headers")
+            if (hdrObj != null) {
+                hdrObj.keys().forEach { k -> hdrMap[k] = hdrObj.optString(k) }
+            }
+            val steps = mutableListOf<String>()
+            val stepsArr = o.optJSONArray("steps")
+            if (stepsArr != null) {
+                for (i in 0 until stepsArr.length()) {
+                    steps.add(stepsArr.optString(i))
+                }
+            }
+            TikTokResolveResult(
                 ok = o.optBoolean("ok", false),
                 inputUrl = o.optString("inputUrl", url),
                 expectedUser = o.optString("expectedUser", ""),
@@ -57,7 +82,8 @@ object PythonBridge {
                 rawResponse = t.message.orEmpty(),
                 steps = listOf("UNVERIFIED (excepción yt-dlp): ${t.message}")
             )
-}
+        }
+    }
 
     suspend fun extractWithYtDlp(
         context: Context,
@@ -99,7 +125,8 @@ object PythonBridge {
         context: Context,
         stream: StreamQuality,
         outputPath: String,
-        listener: PythonProgressListener
+        listener: PythonProgressListener,
+        sessionId: String = "default"
     ): Pair<Boolean, String> {
         return try {
             val py = ensureStarted(context)
@@ -114,7 +141,8 @@ object PythonBridge {
                     JSONObject(stream.headers).toString(),
                     JSONObject(cookiesMap).toString(),
                     ffPath,
-                    listener
+                    listener,
+                    sessionId
                 ).toString()
             val o = JSONObject(raw)
             o.optBoolean("ok", false) to (o.optString("path").ifBlank { o.optString("error") })
@@ -127,12 +155,13 @@ object PythonBridge {
         context: Context,
         stream: StreamQuality,
         outputPath: String,
-        listener: PythonProgressListener
+        listener: PythonProgressListener,
+        sessionId: String = "default"
     ): Pair<Boolean, String> {
         return try {
             val py = ensureStarted(context)
             val targetUrl = if (stream.source == StreamSource.YT_DLP) stream.pageUrl.ifBlank { stream.url } else stream.url
-            val cookieFile = StorageHelper.writeNetscapeCookies(context, stream.pageUrl.ifBlank { stream.url })
+            val cookieFile = StorageHelper.writeNetscapeCookies(context, stream.pageUrl.ifBlank { stream.url }, sessionId)
             val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
                 .callAttr(
@@ -143,7 +172,8 @@ object PythonBridge {
                     JSONObject(stream.headers).toString(),
                     cookieFile,
                     ffPath,
-                    listener
+                    listener,
+                    sessionId
                 ).toString()
             val o = JSONObject(raw)
             o.optBoolean("ok", false) to (o.optString("path").ifBlank { o.optString("error") })
@@ -152,16 +182,16 @@ object PythonBridge {
         }
     }
 
-    fun requestStop(context: Context) {
+    fun requestStop(context: Context, sessionId: String = "default") {
         try {
-            ensureStarted(context).getModule("extractor_bridge").callAttr("request_stop")
+            ensureStarted(context).getModule("extractor_bridge").callAttr("request_stop", sessionId)
         } catch (_: Throwable) {
         }
     }
 
-    fun setPaused(context: Context, paused: Boolean) {
+    fun setPaused(context: Context, paused: Boolean, sessionId: String = "default") {
         try {
-            ensureStarted(context).getModule("extractor_bridge").callAttr("set_paused", paused)
+            ensureStarted(context).getModule("extractor_bridge").callAttr("set_paused", paused, sessionId)
         } catch (_: Throwable) {
         }
     }

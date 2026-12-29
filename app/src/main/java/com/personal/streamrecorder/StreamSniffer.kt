@@ -50,9 +50,20 @@ object StreamSniffer {
             u.contains("/manifest/hls")
     }
 
-    fun buildHeaders(pageUrl: String, extraHeaders: Map<String, String> = emptyMap()): Map<String, String> {
+    fun extractTikTokUser(url: String): String {
+        val m = Regex("""tiktok\.com/@([^/?#]+)""", RegexOption.IGNORE_CASE).find(url)
+        return m?.groupValues?.get(1)?.trim()?.lstripAt()?.lowercase().orEmpty()
+    }
+
+    private fun String.lstripAt(): String = trimStart('@')
+
+    fun buildHeaders(
+        pageUrl: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+        customUserAgent: String? = null
+    ): Map<String, String> {
         val map = LinkedHashMap<String, String>()
-        map["User-Agent"] = DESKTOP_USER_AGENT
+        map["User-Agent"] = customUserAgent?.takeIf { it.isNotBlank() } ?: DESKTOP_USER_AGENT
         if (pageUrl.isNotBlank()) {
             map["Referer"] = pageUrl
             try {
@@ -62,12 +73,10 @@ object StreamSniffer {
                 }
             } catch (_: Exception) {
             }
-            val cookie = try {
-                CookieManager.getInstance().getCookie(pageUrl).orEmpty()
-            } catch (_: Exception) {
-                ""
+            val cookiesMap = StorageHelper.getCookiesMap(pageUrl)
+            if (cookiesMap.isNotEmpty()) {
+                map["Cookie"] = cookiesMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
             }
-            if (cookie.isNotBlank()) map["Cookie"] = cookie
         }
         extraHeaders.forEach { (k, v) -> if (v.isNotBlank()) map[k] = v }
         return map
