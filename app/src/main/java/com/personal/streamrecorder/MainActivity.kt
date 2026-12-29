@@ -560,6 +560,7 @@ fun StreamRecorderMainScreen(
                         }
                     }
                 }
+            }
                             when (selectedTab) {
                 1 -> RecordingTab(
                     state = recState,
