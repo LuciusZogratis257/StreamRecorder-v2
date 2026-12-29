@@ -2,6 +2,8 @@ package com.personal.streamrecorder
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,6 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -57,6 +60,40 @@ object StorageHelper {
     fun getTempDir(context: Context): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         return File(base, "active_recordings").apply { mkdirs() }
+    }
+
+    fun extractRealFrameThumbnail(context: Context, videoFile: File, baseName: String): String {
+        if (!videoFile.exists() || videoFile.length() < 1024L) return ""
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoFile.absolutePath)
+            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                ?: return ""
+            val maxW = 480
+            val bmp = if (raw.width > maxW && raw.height > 0) {
+                val targetH = (raw.height * (maxW.toFloat() / raw.width)).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(raw, maxW, targetH, true).also {
+                    if (it !== raw) raw.recycle()
+                }
+            } else {
+                raw
+            }
+            val dir = File(context.filesDir, "thumbs").apply { mkdirs() }
+            val out = File(dir, "${sanitizeName(baseName)}.jpg")
+            FileOutputStream(out).use { fos ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+            }
+            bmp.recycle()
+            if (out.exists() && out.length() > 0L) out.absolutePath else ""
+        } catch (_: Exception) {
+            ""
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun saveToDownloads(context: Context, sourceFile: File, finalFileName: String): String {
@@ -133,9 +170,7 @@ object StorageHelper {
             buildMap {
                 raw.split(";").forEach { part ->
                     val idx = part.indexOf('=')
-                    if (idx > 0) {
-                        put(part.substring(0, idx).trim(), part.substring(idx + 1).trim())
-                    }
+                    if (idx > 0) put(part.substring(0, idx).trim(), part.substring(idx + 1).trim())
                 }
             }
         } catch (_: Exception) {
@@ -165,9 +200,8 @@ object StorageHelper {
     fun addUrlHistory(context: Context, item: UrlHistoryItem) {
         val current = loadUrlHistory(context).filterNot { it.url == item.url }.toMutableList()
         current.add(0, item)
-        val trimmed = current.take(100)
         val arr = JSONArray()
-        trimmed.forEach {
+        current.take(100).forEach {
             arr.put(JSONObject().apply {
                 put("url", it.url)
                 put("title", it.title)
@@ -196,7 +230,10 @@ object StorageHelper {
                     durationSec = o.optLong("durationSec"),
                     engine = o.optString("engine"),
                     timestamp = o.optLong("timestamp"),
-                    isFallbackRaw = o.optBoolean("isFallbackRaw", false)
+                    isFallbackRaw = o.optBoolean("isFallbackRaw", false),
+                    isCorrupted = o.optBoolean("isCorrupted", false),
+                    corruptedReason = o.optString("corruptedReason", ""),
+                    thumbnailPath = o.optString("thumbnailPath", "")
                 )
             }
         } catch (_: Exception) {
@@ -207,9 +244,8 @@ object StorageHelper {
     fun addRecordingHistory(context: Context, item: RecordingHistoryItem) {
         val current = loadRecordingHistory(context).toMutableList()
         current.add(0, item)
-        val trimmed = current.take(150)
         val arr = JSONArray()
-        trimmed.forEach {
+        current.take(150).forEach {
             arr.put(JSONObject().apply {
                 put("fileName", it.fileName)
                 put("savedUri", it.savedUri)
@@ -221,6 +257,9 @@ object StorageHelper {
                 put("engine", it.engine)
                 put("timestamp", it.timestamp)
                 put("isFallbackRaw", it.isFallbackRaw)
+                put("isCorrupted", it.isCorrupted)
+                put("corruptedReason", it.corruptedReason)
+                put("thumbnailPath", it.thumbnailPath)
             })
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
