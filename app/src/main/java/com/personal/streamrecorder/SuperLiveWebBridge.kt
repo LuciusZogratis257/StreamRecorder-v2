@@ -14,14 +14,18 @@ class SuperLiveWebBridge(
     private val listener: Listener
 ) {
     interface Listener {
-        fun onVideoReady(uid: Int)
+        fun onVideoReady(uid: Long)
+        fun onStatus(message: String) {}
         fun onRecordingStarted()
         fun onRecordingSaved(path: String)
         fun onError(message: String)
     }
 
     @JavascriptInterface
-    fun onVideoReady(uid: Int) = listener.onVideoReady(uid)
+    fun onVideoReady(uid: Long) = listener.onVideoReady(uid)
+
+    @JavascriptInterface
+    fun onStatus(message: String) = listener.onStatus(message)
 
     @JavascriptInterface
     fun onRecordingStarted() = listener.onRecordingStarted()
