@@ -247,9 +247,10 @@ class MainActivity : ComponentActivity() {
 
                 override fun onError(message: String) {
                     runOnUiThread {
+                        superLiveVideoReady.value = false
                         superLiveRecording.value = false
                         superLiveStatus.value = "SuperLive error: $message"
-                        Toast.makeText(this@MainActivity, "SuperLive: $message", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@MainActivity, "SuperLive error: $message", Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -375,7 +376,7 @@ fun StreamRecorderMainScreen(
         }
     }
 
-    LaunchedEffect(superLiveStatus) {
+    LaunchedEffect(superLiveStatus, superLiveUrl) {
         if (superLiveUrl != null && superLiveStatus.isNotBlank()) {
             statusBanner = superLiveStatus
         }
@@ -1064,12 +1065,17 @@ fun StreamRecorderMainScreen(
                     }
 
                     if (statusBanner.isNotBlank()) {
+                        val isError = statusBanner.startsWith("SuperLive error:")
                         val isWarn = statusBanner.startsWith("Aviso") || statusBanner.startsWith("No pude")
                         Text(
                             text = statusBanner,
                             fontSize = 11.sp,
-                            color = if (isWarn) ComposeColor(0xFFFFD54F) else ComposeColor(0xFFB0B8C8),
-                            maxLines = 1,
+                            color = when {
+                                isError -> ComposeColor(0xFFFF6B6B)
+                                isWarn -> ComposeColor(0xFFFFD54F)
+                                else -> ComposeColor(0xFFB0B8C8)
+                            },
+                            maxLines = if (isError) 3 else 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                         )
