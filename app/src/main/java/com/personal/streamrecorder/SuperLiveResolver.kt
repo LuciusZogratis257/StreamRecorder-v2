@@ -9,29 +9,124 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.UUID
 import java.util.zip.Inflater
 
 object SuperLiveResolver {
 
-    class HttpException(val code: Int, val body: String) :
-        Exception("HTTP $code: $body")
+    private const val PREFS_NAME = "sl_guid"
+
+    class HttpException(
+        val code: Int,
+        val body: String,
+        val path: String = "",
+        val host: String = "",
+        val apiCode: String? = null
+    ) : Exception(buildErrorMessage(code, body, path, host, apiCode))
+
+    private fun buildErrorMessage(
+        code: Int,
+        body: String,
+        path: String,
+        host: String,
+        apiCode: String?
+    ): String {
+        val where = if (host.isNotBlank() || path.isNotBlank()) " ($host$path)" else ""
+        val apiTag = if (!apiCode.isNullOrBlank()) " [code=$apiCode]" else ""
+        val hint = if (code == 400 && apiCode == "3") {
+            " — argumento/GUID inválido o rechazado por SuperLive"
+        } else {
+            ""
+        }
+        return "HTTP $code$where$apiTag$hint: $body"
+    }
+
+    /**
+     * Borra el GUID guardado en SharedPreferences para forzar un nuevo registro de dispositivo.
+     * Si se indica [host], solo limpia ese dominio; si es null, limpia todos.
+     */
+    fun clearGuid(ctx: Context, host: String? = null) {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (host.isNullOrBlank()) {
+            prefs.edit().clear().apply()
+        } else {
+            prefs.edit().remove(normalizeHost(host)).apply()
+        }
+    }
+
+    /**
+     * Normaliza el host de una URL de SuperLive (minúsculas, sin www., puerto ni query).
+     */
+    fun extractHost(url: String): String {
+        val trimmed = url.trim()
+        val withoutScheme = if (trimmed.contains("://")) trimmed.substringAfter("://") else trimmed
+        val rawHost = withoutScheme
+            .substringBefore("/")
+            .substringBefore("?")
+            .substringBefore("#")
+            .substringBefore(":")
+        return normalizeHost(rawHost)
+    }
+
+    private fun normalizeHost(rawHost: String): String {
+        val h = rawHost.trim().lowercase(Locale.ROOT).removePrefix("www.")
+        return if (h == "livespr.com") "superlive.chat" else h
+    }
 
     /**
      * Debe llamarse desde Dispatchers.IO.
      */
-    fun resolve(url: String, ctx: Context): JSONObject {
+    fun resolve(url: String, ctx: Context, forceFreshGuid: Boolean = false): JSONObject {
         val m = Regex("/livestream/(\\d+)").find(url)
             ?: throw IllegalArgumentException("URL inválida: falta /livestream/<id>")
         val lid = m.groupValues[1]
 
-        var host = url.substringAfter("://").substringBefore("/").removePrefix("www.")
-        if (host == "livespr.com") host = "superlive.chat"
+        val host = extractHost(url)
+        if (!SuperLiveConfig.API.containsKey(host)) {
+            throw IllegalArgumentException("Dominio no soportado: $host")
+        }
 
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (forceFreshGuid) {
+            prefs.edit().remove(host).apply()
+        }
+
+        return try {
+            resolveForHost(host, lid, prefs)
+        } catch (e: HttpException) {
+            // Si superlive.chat rechaza la petición con HTTP 400 code=3, probar una vez en superlivechat.tv.
+            val shouldFallbackHost = host == "superlive.chat" &&
+                e.code == 400 &&
+                e.apiCode == "3" &&
+                SuperLiveConfig.API.containsKey("superlivechat.tv")
+            if (!shouldFallbackHost) throw e
+
+            val fallbackHost = "superlivechat.tv"
+            if (forceFreshGuid) {
+                prefs.edit().remove(fallbackHost).apply()
+            }
+            try {
+                resolveForHost(fallbackHost, lid, prefs)
+            } catch (fallbackErr: Exception) {
+                throw HttpException(
+                    code = e.code,
+                    body = "${e.body} | fallback $fallbackHost falló: ${fallbackErr.message}",
+                    path = e.path,
+                    host = e.host,
+                    apiCode = e.apiCode
+                )
+            }
+        }
+    }
+
+    private fun resolveForHost(
+        host: String,
+        lid: String,
+        prefs: android.content.SharedPreferences
+    ): JSONObject {
         val base = SuperLiveConfig.API[host]
             ?: throw IllegalArgumentException("Dominio no soportado: $host")
-
-        val prefs = ctx.getSharedPreferences("sl_guid", Context.MODE_PRIVATE)
 
         fun retrieve(guid: String): JSONObject {
             val cp = JSONObject().apply {
@@ -59,21 +154,22 @@ object SuperLiveResolver {
             return post(base, host, "/api/web/livestream/retrieve", body, guid)
         }
 
-        var guid = prefs.getString(host, null)
+        val cachedGuid = prefs.getString(host, null)?.takeIf { it.isNotBlank() }
         var res: JSONObject
 
-        if (guid == null) {
-            guid = registerGuid(base, host)
-            prefs.edit().putString(host, guid).apply()
-            res = retrieve(guid)
+        if (cachedGuid == null) {
+            val freshGuid = registerGuid(base, host)
+            res = retrieve(freshGuid)
+            prefs.edit().putString(host, freshGuid).apply()
         } else {
             try {
-                res = retrieve(guid)
+                res = retrieve(cachedGuid)
             } catch (e: HttpException) {
-                if (e.code == 401 || e.code == 403) {
-                    guid = registerGuid(base, host)
-                    prefs.edit().putString(host, guid).apply()
-                    res = retrieve(guid)
+                if (shouldRetryWithFreshGuid(e)) {
+                    prefs.edit().remove(host).apply()
+                    val freshGuid = registerGuid(base, host)
+                    res = retrieve(freshGuid)
+                    prefs.edit().putString(host, freshGuid).apply()
                 } else {
                     throw e
                 }
@@ -81,7 +177,7 @@ object SuperLiveResolver {
         }
 
         val sd = res.optJSONObject("stream_details")
-            ?: throw IllegalStateException("Sin stream_details")
+            ?: throw IllegalStateException("Sin stream_details en respuesta ($host)")
         val token = sd.optString("agora_channel_token")
         if (token.isEmpty() || sd.optInt("type") != 1 || !sd.optBoolean("is_accepted")) {
             throw IllegalStateException("Live no público o terminado")
@@ -91,8 +187,35 @@ object SuperLiveResolver {
             put("appId", extractAppId(token))
             put("channel", sd.getString("channel_id"))
             put("token", token)
-            put("uid", sd.getInt("agora_id"))
+            put("uid", sd.getLong("agora_id"))
             put("mirrored", sd.optBoolean("is_mirrored", false))
+            put("host", host)
+            put("livestreamId", lid)
+        }
+    }
+
+    private fun shouldRetryWithFreshGuid(e: HttpException): Boolean {
+        return e.code == 400 || e.code == 401 || e.code == 403
+    }
+
+    private fun parseApiErrorCode(body: String): String? {
+        if (body.isBlank()) return null
+        return try {
+            val json = JSONObject(body)
+            when {
+                json.has("code") -> json.opt("code")?.toString()?.takeIf { it.isNotBlank() }
+                json.has("error") -> {
+                    val err = json.optJSONObject("error")
+                    if (err != null && err.has("code")) {
+                        err.opt("code")?.toString()?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                }
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -104,8 +227,8 @@ object SuperLiveResolver {
             body = JSONObject(),
             deviceId = UUID.randomUUID().toString().replace("-", "")
         )
-        val g = reg.optString("guid")
-        if (g.isEmpty()) throw IllegalStateException("device/register sin guid: $reg")
+        val g = reg.optString("guid").trim()
+        if (g.isEmpty()) throw IllegalStateException("device/register sin guid ($host): $reg")
         return g
     }
 
@@ -117,35 +240,51 @@ object SuperLiveResolver {
         deviceId: String
     ): JSONObject {
         val conn = URL(base + path).openConnection() as HttpURLConnection
-        conn.requestMethod = "POST"
-        conn.connectTimeout = 15000
-        conn.readTimeout = 15000
-        conn.doOutput = true
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15000
+            conn.readTimeout = 15000
+            conn.doOutput = true
 
-        conn.setRequestProperty("content-type", "application/json")
-        conn.setRequestProperty("accept", "application/json")
-        conn.setRequestProperty("origin", "https://$host")
-        conn.setRequestProperty("referer", "https://$host/")
-        conn.setRequestProperty(
-            "sec-ch-ua",
-            "\"Brave\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
-        )
-        conn.setRequestProperty("sec-ch-ua-mobile", "?1")
-        conn.setRequestProperty("sec-ch-ua-platform", "\"Android\"")
-        conn.setRequestProperty("sec-fetch-mode", "cors")
-        conn.setRequestProperty("sec-fetch-dest", "empty")
-        conn.setRequestProperty("user-agent", SuperLiveConfig.UA)
-        conn.setRequestProperty("accept-language", "es-US,es;q=0.5")
-        conn.setRequestProperty("device-id", deviceId)
+            conn.setRequestProperty("content-type", "application/json")
+            conn.setRequestProperty("accept", "application/json")
+            conn.setRequestProperty("origin", "https://$host")
+            conn.setRequestProperty("referer", "https://$host/")
+            conn.setRequestProperty(
+                "sec-ch-ua",
+                "\"Brave\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
+            )
+            conn.setRequestProperty("sec-ch-ua-mobile", "?1")
+            conn.setRequestProperty("sec-ch-ua-platform", "\"Android\"")
+            conn.setRequestProperty("sec-fetch-mode", "cors")
+            conn.setRequestProperty("sec-fetch-dest", "empty")
+            conn.setRequestProperty("user-agent", SuperLiveConfig.UA)
+            conn.setRequestProperty("accept-language", "es-US,es;q=0.5")
+            conn.setRequestProperty("device-id", deviceId)
 
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            val payload = body.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
 
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        if (code !in 200..299) throw HttpException(code, text)
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                throw HttpException(
+                    code = code,
+                    body = text,
+                    path = path,
+                    host = host,
+                    apiCode = parseApiErrorCode(text)
+                )
+            }
+            if (text.isBlank()) {
+                throw HttpException(code, "Respuesta vacía", path = path, host = host)
+            }
 
-        return JSONObject(text)
+            return JSONObject(text)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun extractAppId(tok: String): String {
