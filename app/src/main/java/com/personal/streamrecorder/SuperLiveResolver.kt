@@ -2,9 +2,13 @@ package com.personal.streamrecorder
 
 import android.content.Context
 import android.util.Base64
+import com.chaquo.python.PyException
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
@@ -43,15 +47,26 @@ object SuperLiveResolver {
     }
 
     /**
-     * Borra el GUID guardado en SharedPreferences para forzar un nuevo registro de dispositivo.
-     * Si se indica [host], solo limpia ese dominio; si es null, limpia todos.
+     * Borra el GUID guardado (SharedPreferences y .guid.json de Python)
+     * para forzar un nuevo registro de dispositivo.
      */
     fun clearGuid(ctx: Context, host: String? = null) {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (host.isNullOrBlank()) {
             prefs.edit().clear().apply()
+            File(ctx.cacheDir, ".guid.json").delete()
         } else {
             prefs.edit().remove(normalizeHost(host)).apply()
+            val f = File(ctx.cacheDir, ".guid.json")
+            if (f.exists()) {
+                try {
+                    val json = JSONObject(f.readText())
+                    json.remove(normalizeHost(host))
+                    f.writeText(json.toString())
+                } catch (_: Exception) {
+                    f.delete()
+                }
+            }
         }
     }
 
@@ -76,6 +91,7 @@ object SuperLiveResolver {
 
     /**
      * Debe llamarse desde Dispatchers.IO.
+     * Usa sl.py vía Chaquopy (mismo stack HTTP/TLS que Termux que sí funciona).
      */
     fun resolve(url: String, ctx: Context, forceFreshGuid: Boolean = false): JSONObject {
         val m = Regex("/livestream/(\\d+)").find(url)
@@ -87,38 +103,53 @@ object SuperLiveResolver {
             throw IllegalArgumentException("Dominio no soportado: $host")
         }
 
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!Python.isStarted()) {
+            Python.start(AndroidPlatform(ctx))
+        }
+
+        val guidFile = File(ctx.cacheDir, ".guid.json")
         if (forceFreshGuid) {
-            prefs.edit().remove(host).apply()
+            guidFile.delete()
+        } else if (guidFile.exists()) {
+            // Si solo se pidió renovar este host, lo quitamos del JSON
+            try {
+                val json = JSONObject(guidFile.readText())
+                if (json.has(host)) {
+                    json.remove(host)
+                    guidFile.writeText(json.toString())
+                }
+            } catch (_: Exception) {
+                guidFile.delete()
+            }
         }
 
         return try {
-            resolveForHost(host, lid, prefs)
-        } catch (e: HttpException) {
-            // Si superlive.chat rechaza la petición con HTTP 400 code=3, probar una vez en superlivechat.tv.
-            val shouldFallbackHost = host == "superlive.chat" &&
-                e.code == 400 &&
-                e.apiCode == "3" &&
-                SuperLiveConfig.API.containsKey("superlivechat.tv")
-            if (!shouldFallbackHost) throw e
+            val py = Python.getInstance()
+            val sl = py.getModule("sl")
+            val pathlib = py.getModule("pathlib")
 
-            val fallbackHost = "superlivechat.tv"
-            if (forceFreshGuid) {
-                prefs.edit().remove(fallbackHost).apply()
-            }
-            try {
-                resolveForHost(fallbackHost, lid, prefs)
-            } catch (fallbackErr: Exception) {
-                throw HttpException(
-                    code = e.code,
-                    body = "${e.body} | fallback $fallbackHost falló: ${fallbackErr.message}",
-                    path = e.path,
-                    host = e.host,
-                    apiCode = e.apiCode
-                )
-            }
+            // Asegura que sl.py use un archivo escribible en Android
+            val pyPath = pathlib.callAttr("Path", guidFile.absolutePath)
+            sl.put("GUID_FILE", pyPath)
+
+            val resPy = sl.callAttr("resolve", url)
+            val jsonStr = py.getModule("json").callAttr("dumps", resPy).toString()
+            val out = JSONObject(jsonStr)
+
+            // Mantiene campos de compatibilidad con la versión Kotlin anterior
+            if (!out.has("host")) out.put("host", host)
+            if (!out.has("livestreamId")) out.put("livestreamId", lid)
+
+            out
+        } catch (e: PyException) {
+            val raw = e.message ?: "Error resolviendo en sl.py"
+            throw IllegalStateException(raw, e)
         }
     }
+
+    // =====================================================================
+    // Implementación Kotlin original mantenida como respaldo / compatibilidad
+    // =====================================================================
 
     private fun resolveForHost(
         host: String,
