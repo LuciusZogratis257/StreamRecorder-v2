@@ -239,6 +239,9 @@ fun StreamRecorderMainScreen(
     val discardedCandidates = remember { mutableStateListOf<DiscardedCandidate>() }
     val detectorLogs = remember { mutableStateListOf<String>() }
     val seenBaseKeys = remember { mutableSetOf<String>() }
+    var activePageBindingKey by remember { mutableStateOf("") }
+    var pageGeneration by remember { mutableIntStateOf(0) }
+    var lastVerifyBindingKey by remember { mutableStateOf("") }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showDiscarded by remember { mutableStateOf(false) }
     var tikTokInfo by remember { mutableStateOf<TikTokResolveResult?>(null) }
@@ -321,6 +324,27 @@ fun StreamRecorderMainScreen(
         selectedTab = 1
     }
 
+    fun addDetectorLog(line: String) {
+        detectorLogs.add(0, line)
+        if (detectorLogs.size > 60) detectorLogs.removeAt(detectorLogs.lastIndex)
+    }
+
+    fun clearDetectedStreamState(newBindingKey: String, reason: String? = null) {
+        activePageBindingKey = newBindingKey
+        pageGeneration++
+        validatedLive.value = null
+        validatedVariants.clear()
+        discardedCandidates.clear()
+        detectorLogs.clear()
+        seenBaseKeys.clear()
+        tikTokInfo = null
+        lastTikTokRetriedUrl = ""
+        lastVerifyBindingKey = ""
+        if (!reason.isNullOrBlank()) {
+            addDetectorLog(reason)
+        }
+    }
+
     fun registerCandidate(
         rawUrl: String,
         source: StreamSource,
@@ -330,30 +354,85 @@ fun StreamRecorderMainScreen(
         vWidth: Int = 0,
         vHeight: Int = 0,
         areaPx: Long = 0L,
-        durationSec: Double = -1.0
+        durationSec: Double = -1.0,
+        sourceTag: String = "",
+        sourcePageHref: String = ""
     ) {
         if (showQualitySheet) return
         val clean = StreamSniffer.unescapeCandidateUrl(rawUrl)
         if (!clean.startsWith("http")) return
+
+        val page = sourcePageHref.ifBlank { activePageUrl.ifBlank { urlInput } }
+        val currentPage = activePageUrl.ifBlank { urlInput }
+        val currentKey = StreamSniffer.pageBindingKey(currentPage)
+        val candidateKey = StreamSniffer.pageBindingKey(page)
+        val effectiveActiveKey = activePageBindingKey.ifBlank { currentKey }
+
+        if (candidateKey.isNotBlank() && effectiveActiveKey.isNotBlank() && candidateKey != effectiveActiveKey) {
+            return
+        }
+
+        val isTikTok = StreamSniffer.isTikTokUrl(currentPage) || StreamSniffer.isTikTokUrl(page)
+        val expectedTikTokUser = if (isTikTok) StreamSniffer.extractTikTokUser(currentPage.ifBlank { page }) else ""
+        val urlRoomId = StreamSniffer.extractRoomIdFromUrl(clean)
+        val currentTt = tikTokInfo?.takeIf {
+            val ttExp = it.expectedUser.removePrefix("@").lowercase()
+            expectedTikTokUser.isBlank() || ttExp.isBlank() || ttExp == expectedTikTokUser
+        }
+        val activeRoomId = currentTt?.roomId.orEmpty()
+        val domainHint = try { Uri.parse(clean).host.orEmpty() } catch (_: Exception) { "" }
         val keyBase = StreamSniffer.baseUrlKey(clean)
+
+        if (isTikTok && StreamSniffer.isTikTokFeedUrl(currentPage)) {
+            if (seenBaseKeys.add(keyBase)) {
+                val msg = "Ignorado stream del feed TikTok (no corresponde a un /@usuario/live actual)"
+                discardedCandidates.add(0, DiscardedCandidate(keyBase, clean, domainHint, msg))
+                addDetectorLog("DESCARTADO [$domainHint]: $msg")
+            }
+            return
+        }
+
+        if (isTikTok && activeRoomId.isNotBlank() && urlRoomId.isNotBlank() && urlRoomId != activeRoomId) {
+            if (seenBaseKeys.add(keyBase)) {
+                val msg = "Ignorado stream de otro room_id ($urlRoomId ≠ $activeRoomId)"
+                discardedCandidates.add(0, DiscardedCandidate(keyBase, clean, domainHint, msg))
+                addDetectorLog("DESCARTADO [$domainHint]: $msg")
+            }
+            return
+        }
+
+        if (isTikTok && source == StreamSource.JS_JSON && StreamSniffer.isPassiveBodySource(sourceTag)) {
+            val urlMatchesActiveRoom = activeRoomId.isNotBlank() && urlRoomId == activeRoomId
+            val existingRealStream = validatedLive.value != null && validatedLive.value?.source != StreamSource.JS_JSON
+            if (!urlMatchesActiveRoom && (existingRealStream || !isPlaying)) {
+                if (seenBaseKeys.add(keyBase)) {
+                    val msg = "Ignorado stream precargado ($sourceTag) sin coincidencia de room_id con /live actual"
+                    discardedCandidates.add(0, DiscardedCandidate(keyBase, clean, domainHint, msg))
+                    addDetectorLog("DESCARTADO [$domainHint]: $msg")
+                }
+                return
+            }
+        }
+
         if (!seenBaseKeys.add(keyBase)) return
 
-        val page = activePageUrl.ifBlank { urlInput }
-        val isTikTok = page.contains("tiktok.com", true)
-        val expectedTikTokUser = if (isTikTok) StreamSniffer.extractTikTokUser(page) else ""
-
+        val candidateGen = pageGeneration
+        val boundKey = effectiveActiveKey
         val candidate = StreamQuality(
             id = "${source.name}_${keyBase.hashCode()}",
             url = clean,
-            pageUrl = page,
+            pageUrl = currentPage.ifBlank { page },
             label = "Validando…",
             resolution = if (vWidth > 0 && vHeight > 0) "${vWidth}x${vHeight}" else "",
             format = ManifestParser.detectFormatFromUrl(clean),
             source = source,
             headers = headers,
             titleHint = titleHint.ifBlank { activePageTitle },
-            channelHint = expectedTikTokUser.ifBlank { StorageHelper.inferChannelFromUrl(page) },
+            channelHint = expectedTikTokUser.ifBlank { StorageHelper.inferChannelFromUrl(currentPage.ifBlank { page }) },
+            domain = domainHint,
+            roomId = urlRoomId.ifBlank { activeRoomId },
             expectedUser = expectedTikTokUser,
+            resolvedUser = currentTt?.resolvedUser.orEmpty(),
             isPlayingOnPage = isPlaying,
             screenAreaPx = areaPx,
             durationHintSec = durationSec
@@ -362,19 +441,20 @@ fun StreamRecorderMainScreen(
         scope.launch {
             when (val res = LiveValidator.validateCandidate(candidate)) {
                 is ValidationOutcome.Discarded -> {
+                    if (candidateGen != pageGeneration || (boundKey.isNotBlank() && activePageBindingKey != boundKey)) {
+                        return@launch
+                    }
                     val urlIsDirectStream = candidate.format == StreamFormat.FLV || candidate.format == StreamFormat.HLS
                     val hardNoise = StreamSniffer.rejectReasonForUrl(clean) != null
                     if (isTikTok && urlIsDirectStream && !hardNoise) {
-                        // Nunca bloquear un .m3u8/.flv detectado en WebView de TikTok
                         val fallback = candidate.copy(
                             label = if (candidate.format == StreamFormat.FLV) "WebView FLV" else "WebView HLS",
-                            domain = try { Uri.parse(clean).host.orEmpty() } catch (_: Exception) { "" },
+                            domain = domainHint,
                             isLive = false,
                             score = if (isPlaying) 60 else 30,
                             validationReason = "Aviso WebView: detectado pero sin validar (${res.item.reason})"
                         )
-                        detectorLogs.add(0, "AVISO TikTok WebView [${fallback.domain}]: ${res.item.reason}")
-                        if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
+                        addDetectorLog("AVISO TikTok WebView [${fallback.domain}]: ${res.item.reason}")
                         if (validatedLive.value == null) {
                             validatedLive.value = fallback
                             validatedVariants.clear()
@@ -383,13 +463,14 @@ fun StreamRecorderMainScreen(
                         }
                     } else {
                         discardedCandidates.add(0, res.item)
-                        detectorLogs.add(0, res.logLine)
-                        if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
+                        addDetectorLog(res.logLine)
                     }
                 }
                 is ValidationOutcome.Validated -> {
-                    detectorLogs.add(0, res.logLine)
-                    if (detectorLogs.size > 50) detectorLogs.removeAt(detectorLogs.lastIndex)
+                    if (candidateGen != pageGeneration || (boundKey.isNotBlank() && activePageBindingKey != boundKey)) {
+                        return@launch
+                    }
+                    addDetectorLog(res.logLine)
                     val cur = validatedLive.value
                     val enrichedLive = if (isTikTok && expectedTikTokUser.isNotBlank()) {
                         res.live.copy(expectedUser = expectedTikTokUser)
@@ -411,10 +492,10 @@ fun StreamRecorderMainScreen(
                             DiscardedCandidate(keyBase, clean, enrichedLive.domain, "Menor puntaje (${enrichedLive.score} < ${cur.score})")
                         )
                     }
-                    if (page.startsWith("http")) {
+                    if (currentPage.startsWith("http")) {
                         StorageHelper.addUrlHistory(
                             context,
-                            UrlHistoryItem(page, activePageTitle.ifBlank { page }, System.currentTimeMillis(), if (validatedLive.value != null) 1 else 0)
+                            UrlHistoryItem(currentPage, activePageTitle.ifBlank { currentPage }, System.currentTimeMillis(), if (validatedLive.value != null) 1 else 0)
                         )
                         urlHistory = StorageHelper.loadUrlHistory(context)
                     }
@@ -424,15 +505,21 @@ fun StreamRecorderMainScreen(
     }
 
     fun runTikTokVerify(normalized: String, isRetry: Boolean = false) {
+        val verifyGen = pageGeneration
+        val verifyKey = StreamSniffer.pageBindingKey(normalized)
+        lastVerifyBindingKey = verifyKey
         scope.launch {
             val headers = StreamSniffer.buildHeaders(normalized, customUserAgent = currentBrowserUa())
             if (isRetry) {
-                detectorLogs.add("Reintentando room_id/is_live con cookies y User-Agent del WebView...")
+                addDetectorLog("Reintentando room_id/is_live con cookies y User-Agent del WebView...")
             }
             val r = PythonBridge.resolveTikTokWithYtDlp(context, normalized, headers)
+            if (verifyGen != pageGeneration || (verifyKey.isNotBlank() && activePageBindingKey != verifyKey)) {
+                return@launch
+            }
             tikTokInfo = r
-            r.steps.forEach { detectorLogs.add(it) }
-            if (r.rawResponse.isNotBlank()) detectorLogs.add("RAW TikTok: ${r.rawResponse.take(500)}")
+            r.steps.forEach { addDetectorLog(it) }
+            if (r.rawResponse.isNotBlank()) addDetectorLog("RAW TikTok: ${r.rawResponse.take(500)}")
 
             if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
                 val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
@@ -483,13 +570,7 @@ fun StreamRecorderMainScreen(
         }
         urlInput = normalized
         activePageUrl = normalized
-        validatedLive.value = null
-        validatedVariants.clear()
-        discardedCandidates.clear()
-        detectorLogs.clear()
-        seenBaseKeys.clear()
-        tikTokInfo = null
-        lastTikTokRetriedUrl = ""
+        clearDetectedStreamState(StreamSniffer.pageBindingKey(normalized))
         selectedTab = 0
         isAnalyzing = true
 
@@ -772,12 +853,34 @@ fun StreamRecorderMainScreen(
                                     createConfiguredWebView(
                                         ctx = ctx,
                                         onPageChanged = { u, t ->
+                                            val newKey = StreamSniffer.pageBindingKey(u)
+                                            val prevKey = activePageBindingKey
+                                            val navigated = newKey.isNotBlank() && prevKey.isNotBlank() && newKey != prevKey
                                             activePageUrl = u
                                             activePageTitle = t
                                             urlInput = u
+                                            if (navigated) {
+                                                clearDetectedStreamState(
+                                                    newBindingKey = newKey,
+                                                    reason = "Navegación detectada ($prevKey → $newKey): stream anterior limpiado"
+                                                )
+                                                statusBanner = if (StreamSniffer.isTikTokLivePageUrl(u)) {
+                                                    val nextUser = StreamSniffer.extractTikTokUser(u)
+                                                    "Nuevo live: @$nextUser — verificando..."
+                                                } else if (StreamSniffer.isTikTokFeedUrl(u)) {
+                                                    "Feed de TikTok: abre un /@usuario/live para capturar"
+                                                } else {
+                                                    ""
+                                                }
+                                                if (StreamSniffer.isTikTokLivePageUrl(u) && lastVerifyBindingKey != newKey) {
+                                                    runTikTokVerify(u, isRetry = false)
+                                                }
+                                            } else if (prevKey.isBlank() && newKey.isNotBlank()) {
+                                                activePageBindingKey = newKey
+                                            }
                                         },
                                         onPageLoaded = { loadedUrl ->
-                                            if (loadedUrl.contains("tiktok.com/@", true) &&
+                                            if (StreamSniffer.isTikTokLivePageUrl(loadedUrl) &&
                                                 tikTokInfo != null &&
                                                 tikTokInfo?.ok == false &&
                                                 lastTikTokRetriedUrl != loadedUrl
@@ -792,14 +895,33 @@ fun StreamRecorderMainScreen(
                                                 reqHeaders,
                                                 customUserAgent = currentBrowserUa()
                                             )
-                                            registerCandidate(streamUrl, StreamSource.WEBVIEW, hdrs, activePageTitle)
+                                            registerCandidate(
+                                                rawUrl = streamUrl,
+                                                source = StreamSource.WEBVIEW,
+                                                headers = hdrs,
+                                                titleHint = activePageTitle,
+                                                sourceTag = "NETWORK",
+                                                sourcePageHref = activePageUrl.ifBlank { urlInput }
+                                            )
                                         },
-                                        onJsStream = { streamUrl, _, title, isPlaying, w, h, area, dur ->
+                                        onJsStream = { streamUrl, sourceTag, title, isPlaying, w, h, area, dur, pageHref ->
                                             val hdrs = StreamSniffer.buildHeaders(
-                                                activePageUrl.ifBlank { urlInput },
+                                                pageHref.ifBlank { activePageUrl.ifBlank { urlInput } },
                                                 customUserAgent = currentBrowserUa()
                                             )
-                                            registerCandidate(streamUrl, StreamSource.JS_JSON, hdrs, title, isPlaying, w, h, area, dur)
+                                            registerCandidate(
+                                                rawUrl = streamUrl,
+                                                source = StreamSource.JS_JSON,
+                                                headers = hdrs,
+                                                titleHint = title,
+                                                isPlaying = isPlaying,
+                                                vWidth = w,
+                                                vHeight = h,
+                                                areaPx = area,
+                                                durationSec = dur,
+                                                sourceTag = sourceTag,
+                                                sourcePageHref = pageHref
+                                            )
                                         },
                                         onRendererDied = {
                                             webViewVersion++
@@ -957,6 +1079,12 @@ fun StreamRecorderMainScreen(
                                     selectedTab = 0
                                     urlInput = p.exploreUrl
                                     activePageUrl = p.exploreUrl
+                                    clearDetectedStreamState(StreamSniffer.pageBindingKey(p.exploreUrl))
+                                    statusBanner = if (StreamSniffer.isTikTokFeedUrl(p.exploreUrl)) {
+                                        "Feed de TikTok: abre un /@usuario/live para capturar"
+                                    } else {
+                                        ""
+                                    }
                                     webViewRef?.loadUrl(p.exploreUrl)
                                 }
                         ) {
@@ -1248,7 +1376,7 @@ private fun createConfiguredWebView(
     onPageChanged: (String, String) -> Unit,
     onPageLoaded: (String) -> Unit,
     onNetworkStream: (String, Map<String, String>) -> Unit,
-    onJsStream: (String, String, String, Boolean, Int, Int, Long, Double) -> Unit,
+    onJsStream: (String, String, String, Boolean, Int, Int, Long, Double, String) -> Unit,
     onRendererDied: () -> Unit
 ): WebView {
     val wv = WebView(ctx)
@@ -1278,8 +1406,8 @@ private fun createConfiguredWebView(
     }
 
     wv.addJavascriptInterface(
-        StreamSniffer.JsBridge { url, tag, title, playing, w, h, area, dur ->
-            wv.post { onJsStream(url, tag, title, playing, w, h, area, dur) }
+        StreamSniffer.JsBridge { url, tag, title, playing, w, h, area, dur, pageHref ->
+            wv.post { onJsStream(url, tag, title, playing, w, h, area, dur, pageHref) }
         },
         "AndroidSniffer"
     )

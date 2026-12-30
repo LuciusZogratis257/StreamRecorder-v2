@@ -55,6 +55,47 @@ object StreamSniffer {
         return m?.groupValues?.get(1)?.trim()?.lstripAt()?.lowercase().orEmpty()
     }
 
+    fun extractRoomIdFromUrl(url: String): String {
+        val m = Regex("""(?:[?&]room_id=|/room/)(\d{8,})""", RegexOption.IGNORE_CASE).find(url)
+        return m?.groupValues?.get(1).orEmpty()
+    }
+
+    fun isTikTokUrl(url: String): Boolean = url.contains("tiktok.com", ignoreCase = true)
+
+    fun isTikTokLivePageUrl(url: String): Boolean {
+        if (!isTikTokUrl(url)) return false
+        val path = try { Uri.parse(url).path.orEmpty().lowercase() } catch (_: Exception) { url.lowercase() }
+        return Regex("""^/@[^/]+/live/?$""").matches(path)
+    }
+
+    fun isTikTokFeedUrl(url: String): Boolean {
+        if (!isTikTokUrl(url)) return false
+        return !isTikTokLivePageUrl(url)
+    }
+
+    fun pageBindingKey(url: String): String {
+        if (url.isBlank()) return ""
+        return try {
+            val u = Uri.parse(url)
+            val scheme = u.scheme?.lowercase().orEmpty()
+            val host = u.host?.lowercase().orEmpty().removePrefix("www.").removePrefix("m.")
+            val path = u.path.orEmpty().trimEnd('/').lowercase()
+            if (host.contains("tiktok.com")) {
+                val user = extractTikTokUser(url)
+                if (user.isNotBlank()) "tiktok:@$user" else "tiktok:$path"
+            } else {
+                "$scheme://$host$path"
+            }
+        } catch (_: Exception) {
+            url.substringBefore('?').substringBefore('#').trimEnd('/').lowercase()
+        }
+    }
+
+    fun isPassiveBodySource(sourceTag: String): Boolean {
+        val tag = sourceTag.uppercase()
+        return tag.startsWith("JSON_") || tag.endsWith("_BODY")
+    }
+
     private fun String.lstripAt(): String = trimStart('@')
 
     fun buildHeaders(
@@ -95,11 +136,27 @@ object StreamSniffer {
     val INJECTED_SNIFFER_JS: String = """
         (function() {
             if (window.__srSnifferInstalled) {
+                if (window.__srCheckNav) window.__srCheckNav();
                 if (window.__srScanPage) window.__srScanPage();
                 return;
             }
             window.__srSnifferInstalled = true;
             var seenKeys = new Set();
+            var lastHref = location.href;
+
+            function checkNav() {
+                if (location.href !== lastHref) {
+                    lastHref = location.href;
+                    seenKeys.clear();
+                }
+            }
+
+            function isTikTokFeedPage() {
+                var h = (location.hostname || '').toLowerCase();
+                if (h.indexOf('tiktok.com') === -1) return false;
+                var p = (location.pathname || '').toLowerCase();
+                return !/^\/@[^\/]+\/live\/?$/.test(p);
+            }
 
             function videoMetrics() {
                 var best = { playing: false, w: 0, h: 0, area: 0, dur: -1 };
@@ -119,7 +176,9 @@ object StreamSniffer {
             }
 
             function report(url, source) {
+                checkNav();
                 if (!url || typeof url !== 'string') return;
+                if (isTikTokFeedPage()) return;
                 var clean = url.replace(/\\u0026/g, '&').replace(/\\u002[Ff]/g, '/').replace(/\\\//g, '/').replace(/&amp;/g, '&').trim();
                 if (!/^https?:\/\//i.test(clean)) return;
                 var pathOnly = clean.split('?')[0].split('#')[0].toLowerCase();
@@ -133,13 +192,14 @@ object StreamSniffer {
                 seenKeys.add(pathOnly);
                 var m = videoMetrics();
                 try {
-                    window.AndroidSniffer.onStreamFound(clean, source, document.title || '', m.playing, m.w, m.h, m.area, m.dur);
+                    window.AndroidSniffer.onStreamFound(clean, source, document.title || '', m.playing, m.w, m.h, m.area, m.dur, location.href || '');
                 } catch (e) {}
             }
 
             var origFetch = window.fetch;
             if (origFetch) {
                 window.fetch = function() {
+                    checkNav();
                     try {
                         var arg = arguments[0];
                         var url = (typeof arg === 'string') ? arg : (arg && arg.url ? arg.url : '');
@@ -160,6 +220,7 @@ object StreamSniffer {
 
             var origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
+                checkNav();
                 try { report(String(url), 'XHR'); } catch (e) {}
                 this.addEventListener('load', function() {
                     try {
@@ -173,7 +234,9 @@ object StreamSniffer {
             };
 
             function scanText(text, tag) {
+                checkNav();
                 if (!text || text.length < 10) return;
+                if (isTikTokFeedPage()) return;
                 var norm = text.replace(/\\u0026/g, '&').replace(/\\u002[Ff]/g, '/').replace(/\\\\\//g, '/').replace(/\\\//g, '/').replace(/\\"/g, '"');
                 var re = /https?:\/\/[^\s"'<>\\]+(?:\.m3u8|\.mpd|\.flv|pull-flv|hls_pull_url|chunklist)[^\s"'<>\\]*/gi;
                 var m, count = 0;
@@ -184,6 +247,8 @@ object StreamSniffer {
             }
 
             function scanPage() {
+                checkNav();
+                if (isTikTokFeedPage()) return;
                 try {
                     document.querySelectorAll('video, source').forEach(function(el) {
                         if (el.currentSrc) report(el.currentSrc, 'VIDEO_TAG');
@@ -201,6 +266,7 @@ object StreamSniffer {
                 } catch (e) {}
             }
 
+            window.__srCheckNav = checkNav;
             window.__srScanPage = scanPage;
             scanPage();
             setInterval(scanPage, 4500);
@@ -216,7 +282,8 @@ object StreamSniffer {
             width: Int,
             height: Int,
             areaPx: Long,
-            durationSec: Double
+            durationSec: Double,
+            pageHref: String
         ) -> Unit
     ) {
         @JavascriptInterface
@@ -228,11 +295,12 @@ object StreamSniffer {
             width: Int,
             height: Int,
             areaPx: Double,
-            durationSec: Double
+            durationSec: Double,
+            pageHref: String
         ) {
             val clean = unescapeCandidateUrl(url)
             if (clean.startsWith("http")) {
-                onFound(clean, sourceTag, title, isPlaying, width, height, areaPx.toLong(), durationSec)
+                onFound(clean, sourceTag, title, isPlaying, width, height, areaPx.toLong(), durationSec, pageHref)
             }
         }
     }
