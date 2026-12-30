@@ -22,10 +22,12 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -160,8 +162,20 @@ private fun looksLikePlainUsername(raw: String): Boolean {
     return !t.contains(".")
 }
 
+private fun isSuperLiveUrl(url: String): Boolean {
+    val lower = url.lowercase()
+    val isDomain = lower.contains("superlivechat.tv") ||
+        lower.contains("superlive.chat") ||
+        lower.contains("livespr.com")
+    return isDomain && Regex("""/livestream/\d+""").containsMatchIn(lower)
+}
+
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf("")
+    private var superLiveRecorder: SuperLiveWebRecorder? = null
+    private val superLiveVideoReady = mutableStateOf(false)
+    private val superLiveRecording = mutableStateOf(false)
+    private val superLiveStatus = mutableStateOf("")
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -176,10 +190,84 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = AppDarkColors) {
                 StreamRecorderMainScreen(
                     incomingUrl = sharedUrlState.value,
-                    onIncomingUrlConsumed = { sharedUrlState.value = "" }
+                    onIncomingUrlConsumed = { sharedUrlState.value = "" },
+                    superLiveVideoReady = superLiveVideoReady.value,
+                    superLiveRecording = superLiveRecording.value,
+                    superLiveStatus = superLiveStatus.value,
+                    onStartSuperLive = { url, container -> startSuperLive(url, container) },
+                    onSuperLiveStartRec = { onGrabarClick() },
+                    onSuperLiveStopRec = { onPararClick() },
+                    onReleaseSuperLive = { releaseSuperLive() }
                 )
             }
         }
+    }
+
+    private fun startSuperLive(url: String, container: FrameLayout) {
+        superLiveRecorder?.release()
+        superLiveVideoReady.value = false
+        superLiveRecording.value = false
+        superLiveStatus.value = "SuperLive: resolviendo live..."
+
+        superLiveRecorder = SuperLiveWebRecorder(
+            ctx = this,
+            scope = lifecycleScope,
+            bridgeListener = object : SuperLiveWebBridge.Listener {
+                override fun onVideoReady(uid: Int) {
+                    runOnUiThread {
+                        superLiveVideoReady.value = true
+                        superLiveStatus.value = "SuperLive listo (uid=$uid)"
+                    }
+                }
+
+                override fun onRecordingStarted() {
+                    runOnUiThread {
+                        superLiveRecording.value = true
+                        superLiveStatus.value = "SuperLive: grabando WebM..."
+                    }
+                }
+
+                override fun onRecordingSaved(path: String) {
+                    runOnUiThread {
+                        superLiveRecording.value = false
+                        superLiveStatus.value = "SuperLive guardado: $path"
+                        Toast.makeText(this@MainActivity, "SuperLive guardado: $path", Toast.LENGTH_LONG).show()
+                    }
+                }
+
+                override fun onError(message: String) {
+                    runOnUiThread {
+                        superLiveRecording.value = false
+                        superLiveStatus.value = "SuperLive error: $message"
+                        Toast.makeText(this@MainActivity, "SuperLive: $message", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+
+        superLiveRecorder?.loadLive(url, container)
+    }
+
+    private fun onGrabarClick() {
+        superLiveRecorder?.startRecording()
+    }
+
+    private fun onPararClick() {
+        superLiveRecorder?.stopRecording()
+    }
+
+    private fun releaseSuperLive() {
+        superLiveRecorder?.release()
+        superLiveRecorder = null
+        superLiveVideoReady.value = false
+        superLiveRecording.value = false
+        superLiveStatus.value = ""
+    }
+
+    override fun onDestroy() {
+        superLiveRecorder?.release()
+        superLiveRecorder = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -216,7 +304,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun StreamRecorderMainScreen(
     incomingUrl: String,
-    onIncomingUrlConsumed: () -> Unit
+    onIncomingUrlConsumed: () -> Unit,
+    superLiveVideoReady: Boolean = false,
+    superLiveRecording: Boolean = false,
+    superLiveStatus: String = "",
+    onStartSuperLive: (String, FrameLayout) -> Unit = { _, _ -> },
+    onSuperLiveStartRec: () -> Unit = {},
+    onSuperLiveStopRec: () -> Unit = {},
+    onReleaseSuperLive: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -259,6 +354,22 @@ fun StreamRecorderMainScreen(
     var tools by remember { mutableStateOf(ToolAvailability()) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var webViewVersion by remember { mutableIntStateOf(0) }
+    var superLiveUrl by remember { mutableStateOf<String?>(null) }
+    var superLiveContainer by remember { mutableStateOf<FrameLayout?>(null) }
+
+    LaunchedEffect(superLiveUrl, superLiveContainer) {
+        val url = superLiveUrl
+        val container = superLiveContainer
+        if (url != null && container != null) {
+            onStartSuperLive(url, container)
+        }
+    }
+
+    LaunchedEffect(superLiveStatus) {
+        if (superLiveUrl != null && superLiveStatus.isNotBlank()) {
+            statusBanner = superLiveStatus
+        }
+    }
 
     val recState by RecordingService.state.collectAsState()
     val recSessions by RecordingService.sessions.collectAsState()
@@ -674,6 +785,18 @@ fun StreamRecorderMainScreen(
         activePageUrl = normalized
         clearDetectedStreamState(StreamSniffer.pageBindingKey(normalized))
         selectedTab = 0
+
+        if (isSuperLiveUrl(normalized)) {
+            isAnalyzing = false
+            superLiveUrl = normalized
+            statusBanner = "SuperLive: resolviendo live..."
+            return
+        } else if (superLiveUrl != null) {
+            superLiveUrl = null
+            superLiveContainer = null
+            onReleaseSuperLive()
+        }
+
         isAnalyzing = true
 
         if (normalized.contains("tiktok.com", true)) {
@@ -1031,16 +1154,73 @@ fun StreamRecorderMainScreen(
                                     ).also { webViewRef = it }
                                 },
                                 update = { wv ->
-                                    val targetVis = if (selectedTab == 0) View.VISIBLE else View.INVISIBLE
+                                    val targetVis = if (selectedTab == 0 && superLiveUrl == null) View.VISIBLE else View.INVISIBLE
                                     if (wv.visibility != targetVis) {
                                         wv.visibility = targetVis
-                                        if (selectedTab == 0) wv.invalidate()
+                                        if (targetVis == View.VISIBLE) wv.invalidate()
                                     }
                                 }
                             )
                         }
 
-                        if (selectedTab == 0 && (validatedLive.value != null || discardedCandidates.isNotEmpty() || tikTokInfo != null)) {
+                        if (superLiveUrl != null && selectedTab == 0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(ComposeColor.Black)
+                            ) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        FrameLayout(ctx).also { fl ->
+                                            superLiveContainer = fl
+                                        }
+                                    }
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .background(ComposeColor(0xCC12141A))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = { onSuperLiveStartRec() },
+                                        enabled = superLiveVideoReady && !superLiveRecording,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFFE53935)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.FiberManualRecord, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (superLiveRecording) "Grabando..." else "Grabar", fontWeight = FontWeight.Bold)
+                                    }
+                                    Button(
+                                        onClick = { onSuperLiveStopRec() },
+                                        enabled = superLiveRecording,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ComposeColor(0xFF424756)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.Stop, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Parar", fontWeight = FontWeight.Bold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            superLiveUrl = null
+                                            superLiveContainer = null
+                                            onReleaseSuperLive()
+                                            statusBanner = ""
+                                        }
+                                    ) {
+                                        Text("Cerrar")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (selectedTab == 0 && superLiveUrl == null && (validatedLive.value != null || discardedCandidates.isNotEmpty() || tikTokInfo != null)) {
                             val fabHasLive = validatedLive.value != null
                             val ttWarn = tikTokInfo != null && tikTokInfo?.ok == false
                             val fabColor = when {
@@ -1212,6 +1392,11 @@ fun StreamRecorderMainScreen(
                                 .clickable {
                                     showExploreSheet = false
                                     selectedTab = 0
+                                    if (superLiveUrl != null) {
+                                        superLiveUrl = null
+                                        superLiveContainer = null
+                                        onReleaseSuperLive()
+                                    }
                                     urlInput = p.exploreUrl
                                     activePageUrl = p.exploreUrl
                                     clearDetectedStreamState(StreamSniffer.pageBindingKey(p.exploreUrl))
