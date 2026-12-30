@@ -75,7 +75,7 @@ object BinaryTools {
 
     fun formatCommandForLog(cmd: List<String>): String {
         return cmd.joinToString(" ") { arg ->
-            val safe = arg.replace("\r", "\\r").replace("\n", "\\n")
+            val safe = LogSanitizer.mask(arg.replace("\r", "\\r").replace("\n", "\\n"))
             if (safe.contains(" ") || safe.contains(":")) "\"$safe\"" else safe
         }
     }

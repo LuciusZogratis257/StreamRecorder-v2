@@ -382,7 +382,7 @@ fun StreamRecorderMainScreen(
     }
 
     fun addDetectorLog(line: String) {
-        detectorLogs.add(0, line)
+        detectorLogs.add(0, LogSanitizer.mask(line))
         if (detectorLogs.size > 60) detectorLogs.removeAt(detectorLogs.lastIndex)
     }
 
@@ -1057,7 +1057,7 @@ fun StreamRecorderMainScreen(
                     onStop = { RecordingService.stop(context, recState.sessionId) },
                     onClearLogs = { RecordingService.clearLogs(recState.sessionId) },
                     onCopyLogs = {
-                        val text = recState.logs.joinToString("\n")
+                        val text = LogSanitizer.mask(recState.logs.joinToString("\n"))
                         if (text.isNotBlank()) {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("StreamRecorder log", text))
@@ -1333,7 +1333,7 @@ fun StreamRecorderMainScreen(
                                 Text(tt.rejectReason.ifBlank { "Respuesta vacía de yt-dlp" }, fontSize = 11.sp, color = accent)
                                 if (tt.rawResponse.isNotBlank()) {
                                     Text(
-                                        "RAW: ${tt.rawResponse.take(220)}",
+                                        "RAW: ${LogSanitizer.mask(tt.rawResponse.take(220))}",
                                         fontSize = 9.sp,
                                         fontFamily = FontFamily.Monospace,
                                         color = ComposeColor(0xFFC5CDD9),

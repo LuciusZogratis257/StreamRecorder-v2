@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -120,6 +121,16 @@ class RecordingService : Service() {
         }
         val header = "=== $stamp | $engineLabel | $modeShort | $targetLabel ==="
 
+        val streamHost = req.stream.domain.ifBlank {
+            try { Uri.parse(req.stream.url).host.orEmpty() } catch (_: Exception) { "" }
+        }.ifBlank { "-" }
+        val streamType = when (req.stream.format) {
+            StreamFormat.FLV -> "flv"
+            StreamFormat.HLS -> "hls"
+            StreamFormat.DASH -> "dash"
+            StreamFormat.HTTP -> "http"
+        }
+
         if (isTikTok) {
             val exp = req.stream.expectedUser.trim().removePrefix("@").lowercase()
             val res = req.stream.resolvedUser.trim().removePrefix("@").lowercase()
@@ -131,10 +142,12 @@ class RecordingService : Service() {
                 val err = "TikTok redirigió a otro live (@$res ≠ @$exp)"
                 val failLogs = buildList {
                     add(header)
-                    add("[1/5] Entrada: $pageUrl")
+                    add("[1/5] Página actual: $pageUrl")
+                    add("[2/5] Datos: esperado=@${exp.ifBlank { "-" }} resuelto=@${res.ifBlank { "-" }} room_id=${req.stream.roomId.ifBlank { "-" }} host=$streamHost tipo=$streamType")
+                    add("[3/5] Motor=$engineLabel • Motivo=${engineDecision.reason}")
                     if (req.rawValidationLog.isNotBlank()) add("AVISO RAW: ${req.rawValidationLog.take(500)}")
                     add("ERROR: $err")
-                }
+                }.map { LogSanitizer.mask(it) }
                 putSessionState(
                     RecordingUiState(
                         sessionId = sessionId,
@@ -159,10 +172,12 @@ class RecordingService : Service() {
                 val err = "No pude verificar si @$exp está en vivo (usa WebView o 'Grabar de todas formas')"
                 val failLogs = buildList {
                     add(header)
-                    add("[1/5] Entrada: $pageUrl")
+                    add("[1/5] Página actual: $pageUrl")
+                    add("[2/5] Datos: esperado=@${exp.ifBlank { "-" }} resuelto=@${res.ifBlank { "-" }} room_id=${req.stream.roomId.ifBlank { "-" }} host=$streamHost tipo=$streamType")
+                    add("[3/5] Motor=$engineLabel • Motivo=${engineDecision.reason}")
                     if (req.rawValidationLog.isNotBlank()) add("AVISO RAW: ${req.rawValidationLog.take(500)}")
                     add("ERROR: $err")
-                }
+                }.map { LogSanitizer.mask(it) }
                 putSessionState(
                     RecordingUiState(
                         sessionId = sessionId,
@@ -194,9 +209,10 @@ class RecordingService : Service() {
 
         val initLogs = mutableListOf(
             header,
-            "[1/5] Entrada: $pageUrl",
+            "[1/5] Página actual: $pageUrl",
             "[2/5] Datos: esperado=@${req.stream.expectedUser.removePrefix("@").ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.removePrefix("@").ifBlank { channelRaw }} room_id=${req.stream.roomId.ifBlank { "-" }} is_live=${req.stream.isLive} res=${req.stream.resolution.ifBlank { "-" }} calidad=${req.stream.displayQuality}",
-            "[3/5] Modo=${req.startMode.logValue} • Motor=$engineLabel"
+            "[3/5] Stream: host=$streamHost • tipo=$streamType • fuente=${req.stream.source.label}",
+            "[3/5] Modo=${req.startMode.logValue} • Motor=$engineLabel • Motivo=${engineDecision.reason}"
         )
         if (req.engine == RecordEngine.FFMPEG && currentEngine != RecordEngine.FFMPEG) {
             initLogs.add("AVISO: FFmpeg no disponible; usando ${currentEngine.label}")
@@ -207,6 +223,7 @@ class RecordingService : Service() {
         if (req.rawValidationLog.isNotBlank()) {
             initLogs.add("AVISO RAW: ${req.rawValidationLog.take(500)}")
         }
+        val maskedInitLogs = initLogs.map { LogSanitizer.mask(it) }
 
         val initialState = RecordingUiState(
             sessionId = sessionId,
@@ -224,7 +241,7 @@ class RecordingService : Service() {
             streamTitle = req.stream.titleHint,
             maxRetries = req.maxRetries,
             lastError = "",
-            logs = initLogs
+            logs = maskedInitLogs
         )
         putSessionState(initialState, selectIt = true)
 
@@ -448,7 +465,7 @@ class RecordingService : Service() {
                 }
                 updateDoneNotification(doneStatus, finalName, finalSize)
             } catch (e: Exception) {
-                val errMsg = e.message?.ifBlank { e.javaClass.simpleName } ?: "Error desconocido"
+                val errMsg = LogSanitizer.mask(e.message?.ifBlank { e.javaClass.simpleName } ?: "Error desconocido")
                 appendLog(sessionId, "ERROR: $errMsg")
                 updateSession(sessionId) {
                     it.copy(
@@ -813,8 +830,9 @@ class RecordingService : Service() {
         }
 
         private fun appendLog(sessionId: String, msg: String) {
+            val safe = LogSanitizer.mask(msg)
             updateSession(sessionId) { s ->
-                s.copy(logs = (s.logs + msg).takeLast(250))
+                s.copy(logs = (s.logs + safe).takeLast(250))
             }
         }
 
