@@ -194,7 +194,7 @@ class MainActivity : ComponentActivity() {
                     superLiveVideoReady = superLiveVideoReady.value,
                     superLiveRecording = superLiveRecording.value,
                     superLiveStatus = superLiveStatus.value,
-                    onStartSuperLive = { url, container -> startSuperLive(url, container) },
+                    onStartSuperLive = { url, container, forceFreshGuid -> startSuperLive(url, container, forceFreshGuid) },
                     onSuperLiveStartRec = { onGrabarClick() },
                     onSuperLiveStopRec = { onPararClick() },
                     onReleaseSuperLive = { releaseSuperLive() }
@@ -203,20 +203,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startSuperLive(url: String, container: FrameLayout) {
+    private fun startSuperLive(url: String, container: FrameLayout, forceFreshGuid: Boolean = false) {
         superLiveRecorder?.release()
         superLiveVideoReady.value = false
         superLiveRecording.value = false
-        superLiveStatus.value = "SuperLive: resolviendo live..."
+        superLiveStatus.value = if (forceFreshGuid) {
+            "SuperLive: renovando GUID y resolviendo live..."
+        } else {
+            "SuperLive: resolviendo live..."
+        }
 
         superLiveRecorder = SuperLiveWebRecorder(
             ctx = this,
             scope = lifecycleScope,
             bridgeListener = object : SuperLiveWebBridge.Listener {
-                override fun onVideoReady(uid: Int) {
+                override fun onVideoReady(uid: Long) {
                     runOnUiThread {
                         superLiveVideoReady.value = true
                         superLiveStatus.value = "SuperLive listo (uid=$uid)"
+                    }
+                }
+
+                override fun onStatus(message: String) {
+                    runOnUiThread {
+                        superLiveStatus.value = message
                     }
                 }
 
@@ -239,13 +249,13 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         superLiveRecording.value = false
                         superLiveStatus.value = "SuperLive error: $message"
-                        Toast.makeText(this@MainActivity, "SuperLive: $message", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "SuperLive: $message", Toast.LENGTH_LONG).show()
                     }
                 }
             }
         )
 
-        superLiveRecorder?.loadLive(url, container)
+        superLiveRecorder?.loadLive(url, container, forceFreshGuid = forceFreshGuid)
     }
 
     private fun onGrabarClick() {
@@ -308,7 +318,7 @@ fun StreamRecorderMainScreen(
     superLiveVideoReady: Boolean = false,
     superLiveRecording: Boolean = false,
     superLiveStatus: String = "",
-    onStartSuperLive: (String, FrameLayout) -> Unit = { _, _ -> },
+    onStartSuperLive: (String, FrameLayout, Boolean) -> Unit = { _, _, _ -> },
     onSuperLiveStartRec: () -> Unit = {},
     onSuperLiveStopRec: () -> Unit = {},
     onReleaseSuperLive: () -> Unit = {}
@@ -361,7 +371,7 @@ fun StreamRecorderMainScreen(
         val url = superLiveUrl
         val container = superLiveContainer
         if (url != null && container != null) {
-            onStartSuperLive(url, container)
+            onStartSuperLive(url, container, false)
         }
     }
 
@@ -1205,6 +1215,21 @@ fun StreamRecorderMainScreen(
                                         Icon(Icons.Default.Stop, null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("Parar", fontWeight = FontWeight.Bold)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val url = superLiveUrl
+                                            val container = superLiveContainer
+                                            if (url != null && container != null) {
+                                                onStartSuperLive(url, container, true)
+                                            }
+                                        },
+                                        enabled = !superLiveRecording
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Refresh,
+                                            contentDescription = "Reintentar con nuevo GUID"
+                                        )
                                     }
                                     OutlinedButton(
                                         onClick = {
