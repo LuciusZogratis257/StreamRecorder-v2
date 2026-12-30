@@ -99,14 +99,15 @@ class RecordingService : Service() {
         val pageUrl = req.stream.pageUrl.ifBlank { req.stream.url }
         val isTikTok = pageUrl.contains("tiktok.com", ignoreCase = true)
         val sessionId = "rec_${UUID.randomUUID().toString().take(8)}"
-        val currentEngine = resolveEngine(req.engine, req.stream) { /* initial notice added below */ }
+        val engineDecision = resolveEngineDecision(req.engine, req.stream)
+        var currentEngine = engineDecision.engine
 
         val channelRaw = req.stream.resolvedUser.ifBlank {
             req.stream.channelHint.ifBlank { StorageHelper.inferChannelFromUrl(pageUrl) }
         }.removePrefix("@")
         val modeShort = if (req.startMode == StartMode.FROM_START) "desde el inicio" else "desde ahora"
         val stamp = SimpleDateFormat("dd/MM HH:mm", Locale.US).format(Date())
-        val engineLabel = if (currentEngine == RecordEngine.YT_DLP && BinaryTools.isFfmpegAvailable(this)) {
+        var engineLabel = if (currentEngine == RecordEngine.YT_DLP && BinaryTools.isFfmpegAvailable(this)) {
             "yt-dlp + FFmpeg"
         } else {
             currentEngine.label
@@ -246,9 +247,28 @@ class RecordingService : Service() {
                 }
                 updateNotification()
 
+                fun runNativeRecorder() {
+                    val native = NativeRecorder(
+                        maxRetries = req.maxRetries,
+                        startMode = req.startMode,
+                        isPaused = rt.isPaused,
+                        isCancelled = rt.isCancelled,
+                        onProgress = { b, sp, el, sg, retries ->
+                            updateSession(sessionId) {
+                                it.copy(bytesDownloaded = b, speedBytesPerSec = sp, elapsedSeconds = el, segmentsCount = sg, retriesCount = retries)
+                            }
+                            updateNotification()
+                        },
+                        onLog = { appendLog(sessionId, it) }
+                    )
+                    if (req.stream.format == StreamFormat.HLS) native.recordHls(req.stream, tempRaw)
+                    else native.recordDirectStream(req.stream, tempRaw)
+                }
+
                 when (currentEngine) {
                     RecordEngine.FFMPEG -> {
                         var attempt = 0
+                        var fallbackToNative = false
                         while (!rt.isCancelled.get() && attempt < req.maxRetries) {
                             attempt++
                             val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw, req.startMode)
@@ -274,6 +294,15 @@ class RecordingService : Service() {
                             if (rt.isCancelled.get()) break
                             if (res.exitCode == 0 && sizeNow > 1024L) break
 
+                            if (res.protocolNotFound) {
+                                fallbackToNative = true
+                                appendLog(
+                                    sessionId,
+                                    "AVISO: FFmpeg devolvió 'Protocol not found' (sin soporte HTTPS); sin reintentos, fallback inmediato a OkHttp Nativo"
+                                )
+                                break
+                            }
+
                             updateSession(sessionId) { it.copy(retriesCount = attempt) }
                             updateNotification()
 
@@ -291,6 +320,21 @@ class RecordingService : Service() {
                                 }
                             }
                         }
+                        if (fallbackToNative && !rt.isCancelled.get()) {
+                            currentEngine = RecordEngine.NATIVE_OKHTTP
+                            rt.currentEngine = RecordEngine.NATIVE_OKHTTP
+                            engineLabel = RecordEngine.NATIVE_OKHTTP.label
+                            if (tempRaw.exists() && tempRaw.length() < 1024L) tempRaw.delete()
+                            updateSession(sessionId) {
+                                it.copy(
+                                    activeEngine = engineLabel,
+                                    retriesCount = 0,
+                                    statusText = "Grabando ($engineLabel • fallback)"
+                                )
+                            }
+                            updateNotification()
+                            runNativeRecorder()
+                        }
                         recordedFile = tempRaw
                     }
                     RecordEngine.STREAMLINK -> {
@@ -306,21 +350,7 @@ class RecordingService : Service() {
                         recordedFile = File(res.second).takeIf { res.first && it.exists() } ?: tempRaw
                     }
                     else -> {
-                        val native = NativeRecorder(
-                            maxRetries = req.maxRetries,
-                            startMode = req.startMode,
-                            isPaused = rt.isPaused,
-                            isCancelled = rt.isCancelled,
-                            onProgress = { b, sp, el, sg, retries ->
-                                updateSession(sessionId) {
-                                    it.copy(bytesDownloaded = b, speedBytesPerSec = sp, elapsedSeconds = el, segmentsCount = sg, retriesCount = retries)
-                                }
-                                updateNotification()
-                            },
-                            onLog = { appendLog(sessionId, it) }
-                        )
-                        if (req.stream.format == StreamFormat.HLS) native.recordHls(req.stream, tempRaw)
-                        else native.recordDirectStream(req.stream, tempRaw)
+                        runNativeRecorder()
                         recordedFile = tempRaw
                     }
                 }
@@ -440,7 +470,11 @@ class RecordingService : Service() {
         }
     }
 
-    private data class ProcessOutcome(val exitCode: Int, val lastLine: String)
+    private data class ProcessOutcome(
+        val exitCode: Int,
+        val lastLine: String,
+        val protocolNotFound: Boolean = false
+    )
 
     private fun runExternalProcess(
         rt: SessionRuntime,
@@ -450,6 +484,7 @@ class RecordingService : Service() {
         tag: String = "PROC"
     ): ProcessOutcome {
         var lastLine = ""
+        var protocolNotFound = false
         val proc = try {
             ProcessBuilder(cmd).redirectErrorStream(true).start()
         } catch (e: Exception) {
@@ -488,6 +523,12 @@ class RecordingService : Service() {
                 val l = line!!.trim()
                 if (l.isNotEmpty()) {
                     lastLine = l
+                    if (
+                        l.contains("Protocol not found", ignoreCase = true) ||
+                        l.contains("https or dtls protocol not found", ignoreCase = true)
+                    ) {
+                        protocolNotFound = true
+                    }
                     appendLog(rt.id, "[$tag] ${l.take(450)}")
                 }
             }
@@ -508,7 +549,7 @@ class RecordingService : Service() {
             -2
         }
         monitor.cancel()
-        return ProcessOutcome(exitCode, lastLine)
+        return ProcessOutcome(exitCode, lastLine, protocolNotFound)
     }
 
     private fun pyListener(sessionId: String) = object : PythonProgressListener {
@@ -522,20 +563,8 @@ class RecordingService : Service() {
         override fun onLog(message: String) = appendLog(sessionId, message)
     }
 
-    private fun resolveEngine(requested: RecordEngine, stream: StreamQuality, onFallback: (String) -> Unit): RecordEngine {
-        return when (requested) {
-            RecordEngine.FFMPEG -> if (BinaryTools.isFfmpegAvailable(this)) requested else {
-                onFallback("FFmpeg no disponible; usando OkHttp Nativo")
-                RecordEngine.NATIVE_OKHTTP
-            }
-            RecordEngine.AUTO -> when {
-                stream.source == StreamSource.YT_DLP -> RecordEngine.YT_DLP
-                stream.source == StreamSource.STREAMLINK -> RecordEngine.STREAMLINK
-                stream.format == StreamFormat.FLV && BinaryTools.isFfmpegAvailable(this) -> RecordEngine.FFMPEG
-                else -> RecordEngine.NATIVE_OKHTTP
-            }
-            else -> requested
-        }
+    private fun resolveEngineDecision(requested: RecordEngine, stream: StreamQuality): EngineDecision {
+        return previewEngineDecision(requested, stream, BinaryTools.isFfmpegAvailable(this))
     }
 
     private fun stopSession(sessionId: String) {
@@ -687,6 +716,11 @@ class RecordingService : Service() {
         val rawValidationLog: String = ""
     )
 
+    data class EngineDecision(
+        val engine: RecordEngine,
+        val reason: String
+    )
+
     companion object {
         private const val CHANNEL_ID = "stream_recorder_channel"
         private const val NOTIF_ID = 1001
@@ -696,6 +730,49 @@ class RecordingService : Service() {
         const val ACTION_STOP = "com.personal.streamrecorder.STOP"
         const val ACTION_STOP_ALL = "com.personal.streamrecorder.STOP_ALL"
         const val EXTRA_SESSION_ID = "session_id"
+
+        fun previewEngineDecision(
+            requested: RecordEngine,
+            stream: StreamQuality,
+            ffmpegAvailable: Boolean
+        ): EngineDecision {
+            val urlLower = stream.url.lowercase()
+            val pageLower = stream.pageUrl.lowercase()
+            val isTikTok = pageLower.contains("tiktok.com") ||
+                urlLower.contains("tiktok.com") ||
+                urlLower.contains("tiktokcdn")
+            val isHttps = urlLower.startsWith("https://")
+            val isWebViewOrigin = stream.source == StreamSource.WEBVIEW ||
+                stream.source == StreamSource.JS_JSON ||
+                stream.source == StreamSource.MANIFEST
+
+            return when (requested) {
+                RecordEngine.FFMPEG -> if (ffmpegAvailable) {
+                    EngineDecision(RecordEngine.FFMPEG, "seleccionado manualmente por usuario")
+                } else {
+                    EngineDecision(RecordEngine.NATIVE_OKHTTP, "FFmpeg no disponible; usando OkHttp Nativo")
+                }
+                RecordEngine.AUTO -> when {
+                    stream.source == StreamSource.YT_DLP ->
+                        EngineDecision(RecordEngine.YT_DLP, "Auto: fuente yt-dlp")
+                    stream.source == StreamSource.STREAMLINK ->
+                        EngineDecision(RecordEngine.STREAMLINK, "Auto: fuente Streamlink")
+                    isTikTok && isWebViewOrigin ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: TikTok WebView usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
+                    isTikTok ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream de TikTok usa OkHttp Nativo (nunca FFmpeg directo)")
+                    isHttps && isWebViewOrigin ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream HTTPS de WebView usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
+                    isHttps ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream HTTPS usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
+                    stream.format == StreamFormat.FLV && ffmpegAvailable ->
+                        EngineDecision(RecordEngine.FFMPEG, "Auto: FLV HTTP sin TLS con FFmpeg disponible")
+                    else ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: OkHttp Nativo por defecto")
+                }
+                else -> EngineDecision(requested, "seleccionado manualmente por usuario")
+            }
+        }
 
         private val _state = MutableStateFlow(RecordingUiState())
         val state: StateFlow<RecordingUiState> = _state.asStateFlow()
