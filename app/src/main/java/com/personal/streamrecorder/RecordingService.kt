@@ -108,11 +108,7 @@ class RecordingService : Service() {
         }.removePrefix("@")
         val modeShort = if (req.startMode == StartMode.FROM_START) "desde el inicio" else "desde ahora"
         val stamp = SimpleDateFormat("dd/MM HH:mm", Locale.US).format(Date())
-        var engineLabel = if (currentEngine == RecordEngine.YT_DLP && BinaryTools.isFfmpegAvailable(this)) {
-            "yt-dlp + FFmpeg"
-        } else {
-            currentEngine.label
-        }
+        var engineLabel = engineDisplayLabel(currentEngine)
         val targetLabel = if (isTikTok) {
             val u = req.stream.resolvedUser.ifBlank { req.stream.expectedUser.ifBlank { channelRaw } }.removePrefix("@")
             "@${u.ifBlank { "usuario" }}"
@@ -282,10 +278,13 @@ class RecordingService : Service() {
                     else native.recordDirectStream(req.stream, tempRaw)
                 }
 
+                var fallbackToNative = false
+                var fallbackSourceLabel = ""
+                var fallbackTriggerDetail = ""
+
                 when (currentEngine) {
                     RecordEngine.FFMPEG -> {
                         var attempt = 0
-                        var fallbackToNative = false
                         while (!rt.isCancelled.get() && attempt < req.maxRetries) {
                             attempt++
                             val cmd = BinaryTools.buildFfmpegRecordCommand(this@RecordingService, req.stream, tempRaw, req.startMode)
@@ -311,12 +310,10 @@ class RecordingService : Service() {
                             if (rt.isCancelled.get()) break
                             if (res.exitCode == 0 && sizeNow > 1024L) break
 
-                            if (res.protocolNotFound) {
+                            if (res.protocolNotFound || isFfmpegProtocolOrExit8Error(res.lastLine, res.exitCode)) {
                                 fallbackToNative = true
-                                appendLog(
-                                    sessionId,
-                                    "AVISO: FFmpeg devolvió 'Protocol not found' (sin soporte HTTPS); sin reintentos, fallback inmediato a OkHttp Nativo"
-                                )
+                                fallbackSourceLabel = "FFmpeg"
+                                fallbackTriggerDetail = if (res.exitCode == 8) "exitCode=8" else "Protocol not found"
                                 break
                             }
 
@@ -337,39 +334,59 @@ class RecordingService : Service() {
                                 }
                             }
                         }
-                        if (fallbackToNative && !rt.isCancelled.get()) {
-                            currentEngine = RecordEngine.NATIVE_OKHTTP
-                            rt.currentEngine = RecordEngine.NATIVE_OKHTTP
-                            engineLabel = RecordEngine.NATIVE_OKHTTP.label
-                            if (tempRaw.exists() && tempRaw.length() < 1024L) tempRaw.delete()
-                            updateSession(sessionId) {
-                                it.copy(
-                                    activeEngine = engineLabel,
-                                    retriesCount = 0,
-                                    statusText = "Grabando ($engineLabel • fallback)"
-                                )
-                            }
-                            updateNotification()
-                            runNativeRecorder()
-                        }
                         recordedFile = tempRaw
                     }
                     RecordEngine.STREAMLINK -> {
                         val res = PythonBridge.recordWithStreamlink(this@RecordingService, req.stream, tempRaw.absolutePath, pyListener(sessionId), sessionId)
                         if (!res.first) lastEngineError = res.second
                         appendLog(sessionId, "Streamlink fin: ok=${res.first} ${res.second}")
-                        recordedFile = File(res.second).takeIf { res.first && it.exists() } ?: tempRaw
+                        if (!res.first && !rt.isCancelled.get() && isFfmpegProtocolOrExit8Error(res.second)) {
+                            fallbackToNative = true
+                            fallbackSourceLabel = "Streamlink"
+                            fallbackTriggerDetail = res.second.take(180)
+                        } else {
+                            recordedFile = File(res.second).takeIf { res.first && it.exists() } ?: tempRaw
+                        }
                     }
                     RecordEngine.YT_DLP -> {
                         val res = PythonBridge.recordWithYtDlp(this@RecordingService, req.stream, tempRaw.absolutePath, pyListener(sessionId), sessionId)
                         if (!res.first) lastEngineError = res.second
                         appendLog(sessionId, "yt-dlp fin: ok=${res.first} ${res.second}")
-                        recordedFile = File(res.second).takeIf { res.first && it.exists() } ?: tempRaw
+                        if (!res.first && !rt.isCancelled.get() && isFfmpegProtocolOrExit8Error(res.second)) {
+                            fallbackToNative = true
+                            fallbackSourceLabel = engineLabel
+                            fallbackTriggerDetail = res.second.take(180)
+                        } else {
+                            recordedFile = File(res.second).takeIf { res.first && it.exists() } ?: tempRaw
+                        }
                     }
                     else -> {
                         runNativeRecorder()
                         recordedFile = tempRaw
                     }
+                }
+
+                if (fallbackToNative && !rt.isCancelled.get()) {
+                    appendLog(
+                        sessionId,
+                        "AVISO: $fallbackSourceLabel devolvió '$fallbackTriggerDetail' (FFmpeg sin soporte HTTPS); sin reintentos, fallback inmediato a OkHttp Nativo"
+                    )
+                    lastEngineError = ""
+                    currentEngine = RecordEngine.NATIVE_OKHTTP
+                    rt.currentEngine = RecordEngine.NATIVE_OKHTTP
+                    engineLabel = engineDisplayLabel(RecordEngine.NATIVE_OKHTTP)
+                    if (tempRaw.exists() && tempRaw.length() < 1024L) tempRaw.delete()
+                    File("${tempRaw.absolutePath}.part").takeIf { it.exists() }?.delete()
+                    updateSession(sessionId) {
+                        it.copy(
+                            activeEngine = engineLabel,
+                            retriesCount = 0,
+                            statusText = "Grabando ($engineLabel • fallback)"
+                        )
+                    }
+                    updateNotification()
+                    runNativeRecorder()
+                    recordedFile = tempRaw
                 }
 
                 if (!recordedFile.exists() || recordedFile.length() < 1024L) {
@@ -748,6 +765,23 @@ class RecordingService : Service() {
         const val ACTION_STOP_ALL = "com.personal.streamrecorder.STOP_ALL"
         const val EXTRA_SESSION_ID = "session_id"
 
+        fun engineDisplayLabel(engine: RecordEngine): String = when (engine) {
+            RecordEngine.YT_DLP -> "yt-dlp (nativo)"
+            else -> engine.label
+        }
+
+        fun isFfmpegProtocolOrExit8Error(message: String, exitCode: Int = -1): Boolean {
+            if (exitCode == 8) return true
+            val low = message.lowercase()
+            return low.contains("protocol not found") ||
+                low.contains("https or dtls protocol not found") ||
+                low.contains("ffmpeg exited with code 8") ||
+                low.contains("ffmpeg exited with status 8") ||
+                low.contains("exit code 8") ||
+                low.contains("exit status 8") ||
+                low.contains("returncode 8")
+        }
+
         fun previewEngineDecision(
             requested: RecordEngine,
             stream: StreamQuality,
@@ -759,33 +793,38 @@ class RecordingService : Service() {
                 urlLower.contains("tiktok.com") ||
                 urlLower.contains("tiktokcdn")
             val isHttps = urlLower.startsWith("https://")
-            val isWebViewOrigin = stream.source == StreamSource.WEBVIEW ||
-                stream.source == StreamSource.JS_JSON ||
-                stream.source == StreamSource.MANIFEST
+            val isDirectStream = StreamSniffer.isStreamUrl(stream.url)
+            val isPageOnlyUrl = !isDirectStream && (
+                StreamSniffer.isTikTokUrl(stream.url) ||
+                    (stream.pageUrl.isNotBlank() && StreamSniffer.baseUrlKey(stream.url) == StreamSniffer.baseUrlKey(stream.pageUrl))
+                )
 
             return when (requested) {
                 RecordEngine.FFMPEG -> if (ffmpegAvailable) {
-                    EngineDecision(RecordEngine.FFMPEG, "seleccionado manualmente por usuario")
+                    EngineDecision(RecordEngine.FFMPEG, "seleccionado manualmente por usuario (solo HTTP sin TLS; fallback automático si falla)")
                 } else {
-                    EngineDecision(RecordEngine.NATIVE_OKHTTP, "FFmpeg no disponible; usando OkHttp Nativo")
+                    EngineDecision(RecordEngine.NATIVE_OKHTTP, "FFmpeg no disponible; usando descargador nativo")
                 }
                 RecordEngine.AUTO -> when {
-                    stream.source == StreamSource.YT_DLP ->
-                        EngineDecision(RecordEngine.YT_DLP, "Auto: fuente yt-dlp")
-                    stream.source == StreamSource.STREAMLINK ->
-                        EngineDecision(RecordEngine.STREAMLINK, "Auto: fuente Streamlink")
-                    isTikTok && isWebViewOrigin ->
-                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: TikTok WebView usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
+                    // La capacidad real del motor manda sobre stream.source: para TikTok/HTTPS nunca "yt-dlp + FFmpeg" ni FFmpeg directo
+                    isTikTok && isPageOnlyUrl ->
+                        EngineDecision(RecordEngine.YT_DLP, "Auto: página TikTok sin URL directa, usando yt-dlp nativo (sin FFmpeg)")
+                    isTikTok && isHttps && stream.format == StreamFormat.HLS ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: HLS TikTok, FFmpeg sin HTTPS, usando descargador nativo")
+                    isTikTok && isHttps ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: TikTok HTTPS, FFmpeg sin HTTPS, usando descargador nativo")
                     isTikTok ->
-                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream de TikTok usa OkHttp Nativo (nunca FFmpeg directo)")
-                    isHttps && isWebViewOrigin ->
-                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream HTTPS de WebView usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
-                    isHttps ->
-                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream HTTPS usa OkHttp Nativo (FFmpeg incluido sin HTTPS)")
-                    stream.format == StreamFormat.FLV && ffmpegAvailable ->
-                        EngineDecision(RecordEngine.FFMPEG, "Auto: FLV HTTP sin TLS con FFmpeg disponible")
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream TikTok, usando descargador nativo (FFmpeg solo local)")
+                    isHttps && isDirectStream && stream.format == StreamFormat.HLS ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: HLS HTTPS, FFmpeg sin HTTPS, usando descargador nativo")
+                    isHttps && isDirectStream ->
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: stream HTTPS, FFmpeg sin HTTPS, usando descargador nativo")
+                    stream.source == StreamSource.STREAMLINK ->
+                        EngineDecision(RecordEngine.STREAMLINK, "Auto: fuente Streamlink (sin FFmpeg)")
+                    stream.source == StreamSource.YT_DLP ->
+                        EngineDecision(RecordEngine.YT_DLP, "Auto: fuente yt-dlp (descargador nativo, sin FFmpeg)")
                     else ->
-                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: OkHttp Nativo por defecto")
+                        EngineDecision(RecordEngine.NATIVE_OKHTTP, "Auto: descargador nativo (FFmpeg solo local)")
                 }
                 else -> EngineDecision(requested, "seleccionado manualmente por usuario")
             }

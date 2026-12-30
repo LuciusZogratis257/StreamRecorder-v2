@@ -22,7 +22,26 @@ class NativeRecorder(
         .followRedirects(true)
         .build()
 
-    fun recordHls(stream: StreamQuality, outputFile: File): Long {
+    fun recordHls(stream: StreamQuality, outputFile: File, redirectDepth: Int = 0): Long {
+        var pendingPlaylist: String? = null
+        if (redirectDepth < 3) {
+            val initialPlaylist = try {
+                fetchStringWithRetry(stream.url, stream.headers)
+            } catch (_: Exception) {
+                ""
+            }
+            if (initialPlaylist.contains("#EXT-X-STREAM-INF")) {
+                val best = ManifestParser.parseHlsMaster(initialPlaylist, stream.url, stream)
+                    .firstOrNull { it.resolution != "Audio" }
+                if (best != null && best.url != stream.url) {
+                    onLog("[OKHTTP] Master playlist → mejor variante: ${best.displayQuality}")
+                    return recordHls(best, outputFile, redirectDepth + 1)
+                }
+            } else if (initialPlaylist.isNotBlank()) {
+                pendingPlaylist = initialPlaylist
+            }
+        }
+
         val seenSegments = LinkedHashSet<String>()
         var initDownloaded = false
         var firstPlaylistHandled = false
@@ -39,7 +58,7 @@ class NativeRecorder(
                 waitIfPaused()
                 if (isCancelled.get()) break
 
-                val playlistBody = try {
+                val playlistBody = pendingPlaylist?.also { pendingPlaylist = null } ?: try {
                     fetchStringWithRetry(stream.url, stream.headers)
                 } catch (e: Exception) {
                     playlistRetries++
@@ -51,13 +70,12 @@ class NativeRecorder(
                 }
                 playlistRetries = 0
 
-                if (playlistBody.contains("#EXT-X-STREAM-INF")) {
-                    val best = kotlinx.coroutines.runBlocking {
-                        ManifestParser.fetchAndParse(stream)
-                    }.firstOrNull()
+                if (redirectDepth < 3 && playlistBody.contains("#EXT-X-STREAM-INF")) {
+                    val best = ManifestParser.parseHlsMaster(playlistBody, stream.url, stream)
+                        .firstOrNull { it.resolution != "Audio" }
                     if (best != null && best.url != stream.url) {
-                        onLog("Redirigiendo master playlist a ${best.label}")
-                        return recordHls(best, outputFile)
+                        onLog("[OKHTTP] Redirigiendo master playlist a ${best.displayQuality}")
+                        return recordHls(best, outputFile, redirectDepth + 1)
                     }
                 }
 

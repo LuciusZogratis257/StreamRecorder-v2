@@ -135,6 +135,8 @@ def _probe_tiktok_webcast_api(expected: str, headers: dict, steps: list) -> dict
 
         pull_url = ""
         quality_label = "Best"
+        resolution = ""
+        bitrate_kbps = 0
         stream_data_str = ((live_room.get("streamData") or {}).get("pull_data") or {}).get("stream_data") or ""
         if stream_data_str:
             try:
@@ -146,6 +148,18 @@ def _probe_tiktok_webcast_api(expected: str, headers: dict, steps: list) -> dict
                     if cand:
                         pull_url = cand
                         quality_label = pref.upper()
+                        sdk_raw = entry.get("sdk_params")
+                        if sdk_raw:
+                            try:
+                                sdk = json.loads(sdk_raw) if isinstance(sdk_raw, str) else sdk_raw
+                                res_val = str(sdk.get("resolution") or "").strip()
+                                if re.match(r"^\d+x\d+$", res_val):
+                                    resolution = res_val
+                                vbr = int(sdk.get("vbitrate") or 0)
+                                if vbr > 0:
+                                    bitrate_kbps = vbr // 1000 if vbr > 20000 else vbr
+                            except Exception:
+                                pass
                         break
             except Exception:
                 pass
@@ -167,6 +181,8 @@ def _probe_tiktok_webcast_api(expected: str, headers: dict, steps: list) -> dict
                 "isLive": True,
                 "m3u8Url": pull_url,
                 "qualityLabel": quality_label,
+                "resolution": resolution,
+                "bitrateKbps": bitrate_kbps,
                 "raw": raw_text,
             }
         if room_status == 4:
@@ -229,8 +245,6 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
         }
         if cookie_file and os.path.exists(cookie_file):
             opts["cookiefile"] = cookie_file
-        if ffmpeg_path and os.path.exists(ffmpeg_path):
-            opts["ffmpeg_location"] = ffmpeg_path
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -261,7 +275,9 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
                 "title": api_res.get("title", ""), "isLive": True,
                 "roomId": api_res.get("roomId", ""), "m3u8Url": api_res["m3u8Url"],
                 "qualityLabel": api_res.get("qualityLabel", "Best"),
-                "resolution": "", "bitrateKbps": 0, "headers": base_headers,
+                "resolution": api_res.get("resolution", ""),
+                "bitrateKbps": int(api_res.get("bitrateKbps") or 0),
+                "headers": base_headers,
                 "status": "VERIFIED", "rawResponse": "", "steps": steps,
             })
         if api_res.get("status") == "OFFLINE":
@@ -414,27 +430,74 @@ def resolve_tiktok_live(url: str, headers_json: str, cookie_file: str = "", ffmp
             "rawResponse": raw_snapshot, "steps": steps,
         })
 
-    playable.sort(key=lambda f: (
-        1 if ".m3u8" in str(f.get("url")).lower() else 0,
-        f.get("height") or 0,
-        f.get("fps") or 0,
-        f.get("tbr") or 0,
-    ), reverse=True)
+    def _parse_wh(fmt: dict):
+        w = int(fmt.get("width") or 0)
+        h = int(fmt.get("height") or 0)
+        if (w <= 0 or h <= 0) and fmt.get("resolution"):
+            m = re.match(r"^\s*(\d+)\s*x\s*(\d+)\s*$", str(fmt.get("resolution")))
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+        return w, h
+
+    def _parse_tbr(fmt: dict) -> float:
+        tbr = fmt.get("tbr")
+        if tbr:
+            return float(tbr)
+        return float((fmt.get("vbr") or 0) + (fmt.get("abr") or 0))
+
+    def _tiktok_tier_rank(fmt: dict) -> int:
+        hint = " ".join([
+            str(fmt.get("format_id") or ""),
+            str(fmt.get("format_note") or ""),
+            str(fmt.get("url") or "").split("?")[0],
+        ]).lower()
+        if "origin" in hint:
+            return 5
+        if any(k in hint for k in ("uhd", "fhd", "full_hd", "fullhd", "1080")):
+            return 4
+        if re.search(r"(^|[-_/])hd($|[-_/])", hint) or "720" in hint:
+            return 3
+        if re.search(r"(^|[-_/])sd($|[-_/])", hint) or "540" in hint or "480" in hint:
+            return 2
+        if re.search(r"(^|[-_/])ld($|[-_/])", hint) or "360" in hint:
+            return 1
+        return 0
+
+    def _format_sort_key(f: dict):
+        is_hls = 1 if ".m3u8" in str(f.get("url") or "").lower() else 0
+        _, h = _parse_wh(f)
+        fps_val = float(f.get("fps") or 0)
+        tbr_val = _parse_tbr(f)
+        tier = _tiktok_tier_rank(f)
+        return (
+            is_hls,
+            h,
+            tier if h == 0 else 0,
+            fps_val,
+            tbr_val,
+            tier,
+        )
+
+    playable.sort(key=_format_sort_key, reverse=True)
     best = playable[0]
-    w, h = best.get("width") or 0, best.get("height") or 0
+    w, h = _parse_wh(best)
     fps = int(round(best.get("fps") or 0))
+    tbr_kbps = int(round(_parse_tbr(best)))
     label = f"{h}p{fps if fps >= 45 else ''}" if h > 0 else (best.get("format_note") or best.get("format_id") or "Best")
     out_headers = dict(base_headers)
     if best.get("http_headers"):
         out_headers.update(best["http_headers"])
 
-    steps.append(f"VERIFIED: {label} room_id={room_id}")
+    steps.append(
+        f"VERIFIED: {label} res={f'{w}x{h}' if w > 0 and h > 0 else '-'} tbr={tbr_kbps}kbps "
+        f"({len(playable)} formatos) room_id={room_id}"
+    )
     return json.dumps({
         "ok": True, "inputUrl": url, "expectedUser": expected,
         "resolvedUser": resolved_user, "title": title, "isLive": True,
         "roomId": room_id, "m3u8Url": best["url"], "qualityLabel": label,
         "resolution": f"{w}x{h}" if w > 0 and h > 0 else "",
-        "bitrateKbps": int(best.get("tbr") or 0), "headers": out_headers,
+        "bitrateKbps": tbr_kbps, "headers": out_headers,
         "status": "VERIFIED", "rawResponse": "", "steps": steps,
     })
 
@@ -483,8 +546,6 @@ def extract_with_ytdlp(url: str, headers_json: str, cookie_file: str = "", ffmpe
         }
         if cookie_file and os.path.exists(cookie_file):
             opts["cookiefile"] = cookie_file
-        if ffmpeg_path and os.path.exists(ffmpeg_path):
-            opts["ffmpeg_location"] = ffmpeg_path
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -576,8 +637,6 @@ def extract_with_streamlink(url: str, headers_json: str, cookies_json: str, ffmp
             session.set_option("http-headers", headers)
         if cookies:
             session.set_option("http-cookies", cookies)
-        if ffmpeg_path and os.path.exists(ffmpeg_path):
-            session.set_option("ffmpeg-ffmpeg", ffmpeg_path)
         found = session.streams(url)
         streams = []
         for name, st in found.items():
@@ -617,8 +676,6 @@ def record_with_streamlink(page_url, quality_name, output_path, headers_json, co
             session.set_option("http-headers", headers)
         if cookies:
             session.set_option("http-cookies", cookies)
-        if ffmpeg_path and os.path.exists(ffmpeg_path):
-            session.set_option("ffmpeg-ffmpeg", ffmpeg_path)
         streams = session.streams(page_url)
         if not streams:
             return json.dumps({"ok": False, "error": "Streamlink no encontró streams"})
@@ -683,23 +740,31 @@ def record_with_ytdlp(target_url, format_id, output_path, headers_json, cookie_f
                 time.sleep(0.25)
             listener.onProgress(int(d.get("downloaded_bytes") or 0), int(d.get("speed") or 0), int(time.time() - start_ts), 0)
 
+        clean_format = (format_id or "").strip()
+        if not clean_format or clean_format == "best_hls" or "+" in clean_format:
+            clean_format = "best[protocol^=m3u8]/best[ext=mp4]/best[ext=flv]/best"
+
         opts = {
             "outtmpl": output_path,
-            "format": format_id or "best",
+            "format": clean_format,
             "noplaylist": True,
             "no_color": True,
             "quiet": True,
             "retries": 10,
             "fragment_retries": 10,
-            "hls_use_mpegts": True,
+            "hls_prefer_native": True,
+            "hls_use_mpegts": False,
+            "prefer_ffmpeg": False,
+            "allow_multiple_video_streams": False,
+            "allow_multiple_audio_streams": False,
+            "fixup": "never",
+            "nopostoverwrites": True,
             "overwrites": True,
             "http_headers": headers,
             "progress_hooks": [hook],
         }
         if cookie_file and os.path.exists(cookie_file):
             opts["cookiefile"] = cookie_file
-        if ffmpeg_path and os.path.exists(ffmpeg_path):
-            opts["ffmpeg_location"] = ffmpeg_path
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.download([target_url])

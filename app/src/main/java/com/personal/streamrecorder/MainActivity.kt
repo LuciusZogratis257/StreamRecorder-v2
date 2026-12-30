@@ -595,7 +595,7 @@ fun StreamRecorderMainScreen(
             if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
                 val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
                 val preservedRes = r.resolution.ifBlank { existingWebView?.resolution.orEmpty() }
-                val item = StreamQuality(
+                val baseItem = StreamQuality(
                     id = "TT_${r.roomId}",
                     url = r.m3u8Url,
                     pageUrl = normalized,
@@ -614,10 +614,39 @@ fun StreamRecorderMainScreen(
                     resolvedUser = r.resolvedUser,
                     validationReason = "TikTok verificado: @${r.resolvedUser} room_id=${r.roomId}"
                 )
-                validatedLive.value = item
+                val expanded = if (baseItem.format == StreamFormat.HLS) {
+                    val parsed = ManifestParser.fetchAndParse(baseItem)
+                    if (verifyGen != pageGeneration || (verifyKey.isNotBlank() && activePageBindingKey != verifyKey)) {
+                        return@launch
+                    }
+                    val videoOnly = parsed.filter { it.resolution != "Audio" }.ifEmpty { parsed }
+                    videoOnly.map { v ->
+                        val vDomain = try { Uri.parse(v.url).host.orEmpty() } catch (_: Exception) { "" }
+                        v.copy(
+                            source = StreamSource.YT_DLP,
+                            domain = vDomain.ifBlank { baseItem.domain },
+                            isLive = true,
+                            roomId = r.roomId,
+                            expectedUser = r.expectedUser,
+                            resolvedUser = r.resolvedUser,
+                            titleHint = r.title,
+                            channelHint = r.resolvedUser,
+                            resolution = v.resolution.ifBlank { preservedRes },
+                            bitrateKbps = if (v.bitrateKbps > 0) v.bitrateKbps else r.bitrateKbps,
+                            validationReason = baseItem.validationReason
+                        )
+                    }
+                } else {
+                    listOf(baseItem)
+                }
+                val bestItem = expanded.firstOrNull() ?: baseItem
+                if (expanded.size > 1 || (bestItem.resolution != baseItem.resolution && bestItem.resolution.isNotBlank())) {
+                    addDetectorLog("HLS master TikTok: ${expanded.size} variante(s) → mejor ${bestItem.displayQuality}")
+                }
+                validatedLive.value = bestItem
                 validatedVariants.clear()
-                validatedVariants.add(item)
-                statusBanner = "Live detectado: @${r.resolvedUser} • ${r.qualityLabel}"
+                validatedVariants.addAll(expanded.ifEmpty { listOf(bestItem) })
+                statusBanner = "Live detectado: @${r.resolvedUser} • ${bestItem.displayQuality}"
             } else if (validatedLive.value != null) {
                 val rid = r.roomId.ifBlank { "-" }
                 statusBanner = "Aviso: no verificado por yt-dlp (room_id=$rid), pero WebView detectó stream activo"
@@ -773,7 +802,7 @@ fun StreamRecorderMainScreen(
                     context,
                     RecordingService.StartRequest(
                         stream = stream,
-                        engine = if (selectedRecordEngine == RecordEngine.AUTO) RecordEngine.YT_DLP else selectedRecordEngine,
+                        engine = selectedRecordEngine,
                         startMode = selectedStartMode,
                         remuxToMp4 = settings.remuxToMp4,
                         maxRetries = settings.maxRetries,
@@ -1441,9 +1470,14 @@ fun StreamRecorderMainScreen(
                                     color = ComposeColor(0xFFD0D7E2)
                                 )
                                 Text(
-                                    "Motor: ${engineDecision.engine.label} • ${mainLive.format.name} • ${mainLive.source.label}",
+                                    "Motor: ${RecordingService.engineDisplayLabel(engineDecision.engine)} • ${mainLive.format.name} • ${mainLive.source.label}",
                                     fontSize = 11.sp,
                                     color = if (forceMain) ComposeColor(0xFFFFD54F) else ComposeColor(0xFF81C784)
+                                )
+                                Text(
+                                    "Motivo: ${engineDecision.reason}",
+                                    fontSize = 10.sp,
+                                    color = ComposeColor(0xFFB0B8C8)
                                 )
                                 Text(
                                     "Host: ${mainLive.domain.ifBlank { "-" }}",

@@ -54,7 +54,7 @@ object ManifestParser {
         }
     }
 
-    private fun parseHlsMaster(
+    fun parseHlsMaster(
         content: String,
         masterUrl: String,
         baseItem: StreamQuality
@@ -67,8 +67,9 @@ object ManifestParser {
             if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 val attrs = line.substringAfter(":")
                 val res = Regex("""RESOLUTION=(\d+x\d+)""").find(attrs)?.groupValues?.get(1).orEmpty()
-                val bw = Regex("""BANDWIDTH=(\d+)""").find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val avgBw = Regex("""AVERAGE-BANDWIDTH=(\d+)""").find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: bw
+                val bw = Regex("""(?<![A-Z-])BANDWIDTH=(\d+)""").find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val avgBw = Regex("""AVERAGE-BANDWIDTH=(\d+)""").find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                val effectiveBw = if (avgBw > 0L) avgBw else bw
                 val fps = Regex("""FRAME-RATE=([0-9.]+)""").find(attrs)?.groupValues?.get(1)?.toDoubleOrNull()?.roundToInt() ?: 0
                 val codecs = Regex("""CODECS="([^"]+)"""").find(attrs)?.groupValues?.get(1).orEmpty()
 
@@ -82,7 +83,7 @@ object ManifestParser {
                     val label = when {
                         height > 0 && fps >= 45 -> "${height}p${fps}"
                         height > 0 -> "${height}p"
-                        else -> "HLS ${avgBw / 1000}k"
+                        else -> "HLS ${effectiveBw / 1000}k"
                     }
                     results.add(
                         baseItem.copy(
@@ -90,7 +91,7 @@ object ManifestParser {
                             url = streamUrl,
                             label = label,
                             resolution = res,
-                            bitrateKbps = (avgBw / 1000L).toInt(),
+                            bitrateKbps = (effectiveBw / 1000L).toInt(),
                             fps = fps,
                             format = StreamFormat.HLS,
                             source = StreamSource.MANIFEST,

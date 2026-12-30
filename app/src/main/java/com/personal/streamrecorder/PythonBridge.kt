@@ -38,9 +38,8 @@ object PythonBridge {
         return@withContext try {
             val py = ensureStarted(context)
             val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
-                .callAttr("resolve_tiktok_live", url, JSONObject(headers).toString(), cookieFile, ffPath)
+                .callAttr("resolve_tiktok_live", url, JSONObject(headers).toString(), cookieFile, "")
                 .toString()
             val o = JSONObject(raw)
             val hdrMap = mutableMapOf<String, String>()
@@ -93,9 +92,8 @@ object PythonBridge {
         return@withContext try {
             val py = ensureStarted(context)
             val cookieFile = StorageHelper.writeNetscapeCookies(context, url)
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
-                .callAttr("extract_with_ytdlp", url, JSONObject(headers).toString(), cookieFile, ffPath)
+                .callAttr("extract_with_ytdlp", url, JSONObject(headers).toString(), cookieFile, "")
                 .toString()
             parseStreamsJson(raw, url, StreamSource.YT_DLP)
         } catch (_: Throwable) {
@@ -111,9 +109,8 @@ object PythonBridge {
         return@withContext try {
             val py = ensureStarted(context)
             val cookiesMap = StorageHelper.getCookiesMap(url)
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
-                .callAttr("extract_with_streamlink", url, JSONObject(headers).toString(), JSONObject(cookiesMap).toString(), ffPath)
+                .callAttr("extract_with_streamlink", url, JSONObject(headers).toString(), JSONObject(cookiesMap).toString(), "")
                 .toString()
             parseStreamsJson(raw, url, StreamSource.STREAMLINK)
         } catch (_: Throwable) {
@@ -131,7 +128,6 @@ object PythonBridge {
         return try {
             val py = ensureStarted(context)
             val cookiesMap = StorageHelper.getCookiesMap(stream.pageUrl.ifBlank { stream.url })
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
                 .callAttr(
                     "record_with_streamlink",
@@ -140,7 +136,7 @@ object PythonBridge {
                     outputPath,
                     JSONObject(stream.headers).toString(),
                     JSONObject(cookiesMap).toString(),
-                    ffPath,
+                    "",
                     listener,
                     sessionId
                 ).toString()
@@ -160,9 +156,12 @@ object PythonBridge {
     ): Pair<Boolean, String> {
         return try {
             val py = ensureStarted(context)
-            val targetUrl = if (stream.source == StreamSource.YT_DLP) stream.pageUrl.ifBlank { stream.url } else stream.url
+            val targetUrl = if (stream.source == StreamSource.YT_DLP && !StreamSniffer.isStreamUrl(stream.url)) {
+                stream.pageUrl.ifBlank { stream.url }
+            } else {
+                stream.url
+            }
             val cookieFile = StorageHelper.writeNetscapeCookies(context, stream.pageUrl.ifBlank { stream.url }, sessionId)
-            val ffPath = if (BinaryTools.isFfmpegAvailable(context)) BinaryTools.ffmpegFile(context).absolutePath else ""
             val raw = py.getModule("extractor_bridge")
                 .callAttr(
                     "record_with_ytdlp",
@@ -171,7 +170,7 @@ object PythonBridge {
                     outputPath,
                     JSONObject(stream.headers).toString(),
                     cookieFile,
-                    ffPath,
+                    "",
                     listener,
                     sessionId
                 ).toString()
