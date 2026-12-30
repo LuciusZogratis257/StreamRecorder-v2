@@ -246,6 +246,7 @@ fun StreamRecorderMainScreen(
     var showDiscarded by remember { mutableStateOf(false) }
     var tikTokInfo by remember { mutableStateOf<TikTokResolveResult?>(null) }
     var lastTikTokRetriedUrl by remember { mutableStateOf("") }
+    var pendingMismatchPrompt by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
 
     var pendingUsernameForPlatform by remember { mutableStateOf<String?>(null) }
     var showExploreSheet by remember { mutableStateOf(false) }
@@ -303,16 +304,72 @@ fun StreamRecorderMainScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    fun mergeVerifiedTikTokInfo(stream: StreamQuality, tt: TikTokResolveResult? = tikTokInfo): StreamQuality {
+        val info = tt ?: return stream
+        val sExp = stream.expectedUser.removePrefix("@").lowercase()
+        val ttExp = info.expectedUser.removePrefix("@").lowercase()
+        if (sExp.isNotBlank() && ttExp.isNotBlank() && sExp != ttExp) return stream
+        val mergedLabel = when {
+            info.qualityLabel.isNotBlank() && (
+                stream.label.isBlank() ||
+                    stream.label == "Best" ||
+                    stream.label == "Validando…" ||
+                    stream.label.startsWith("WebView ")
+                ) -> info.qualityLabel
+            else -> stream.label
+        }
+        return stream.copy(
+            label = mergedLabel,
+            resolution = stream.resolution.ifBlank { info.resolution },
+            bitrateKbps = if (stream.bitrateKbps > 0) stream.bitrateKbps else info.bitrateKbps,
+            roomId = stream.roomId.ifBlank { info.roomId },
+            expectedUser = stream.expectedUser.ifBlank { info.expectedUser },
+            resolvedUser = stream.resolvedUser.ifBlank { info.resolvedUser },
+            titleHint = stream.titleHint.ifBlank { info.title },
+            channelHint = stream.channelHint.ifBlank { info.resolvedUser.ifBlank { info.expectedUser } }
+        )
+    }
+
+    fun userMismatchWarning(stream: StreamQuality, tt: TikTokResolveResult? = tikTokInfo): String? {
+        val enriched = mergeVerifiedTikTokInfo(stream, tt)
+        val exp = enriched.expectedUser.trim().removePrefix("@").lowercase()
+        val res = enriched.resolvedUser.trim().removePrefix("@").lowercase()
+        if (tt?.status == "REDIRECT_MISMATCH") {
+            return tt.rejectReason.ifBlank {
+                "El stream detectado (@${res.ifBlank { "?" }}) no coincide con el usuario esperado (@${exp.ifBlank { "?" }})."
+            }
+        }
+        if (exp.isNotBlank() && res.isNotBlank() && exp != res) {
+            return "El stream pertenece a @$res, pero estabas viendo @$exp."
+        }
+        return null
+    }
+
     fun startRecordingRequest(
         stream: StreamQuality,
         engine: RecordEngine = selectedRecordEngine,
         forceAllowUnverified: Boolean = false,
-        rawValidationLog: String = ""
+        rawValidationLog: String = "",
+        skipMismatchConfirm: Boolean = false
     ) {
+        val enriched = mergeVerifiedTikTokInfo(stream)
+        val mismatch = if (!skipMismatchConfirm) userMismatchWarning(enriched) else null
+        if (mismatch != null) {
+            pendingMismatchPrompt = mismatch to {
+                startRecordingRequest(
+                    stream = enriched,
+                    engine = engine,
+                    forceAllowUnverified = true,
+                    rawValidationLog = rawValidationLog,
+                    skipMismatchConfirm = true
+                )
+            }
+            return
+        }
         RecordingService.start(
             context,
             RecordingService.StartRequest(
-                stream = stream,
+                stream = enriched,
                 engine = engine,
                 startMode = selectedStartMode,
                 remuxToMp4 = settings.remuxToMp4,
@@ -447,12 +504,14 @@ fun StreamRecorderMainScreen(
                     val urlIsDirectStream = candidate.format == StreamFormat.FLV || candidate.format == StreamFormat.HLS
                     val hardNoise = StreamSniffer.rejectReasonForUrl(clean) != null
                     if (isTikTok && urlIsDirectStream && !hardNoise) {
-                        val fallback = candidate.copy(
-                            label = if (candidate.format == StreamFormat.FLV) "WebView FLV" else "WebView HLS",
-                            domain = domainHint,
-                            isLive = false,
-                            score = if (isPlaying) 60 else 30,
-                            validationReason = "Aviso WebView: detectado pero sin validar (${res.item.reason})"
+                        val fallback = mergeVerifiedTikTokInfo(
+                            candidate.copy(
+                                label = if (candidate.format == StreamFormat.FLV) "WebView FLV" else "WebView HLS",
+                                domain = domainHint,
+                                isLive = false,
+                                score = if (isPlaying) 60 else 30,
+                                validationReason = "Aviso WebView: detectado pero sin validar (${res.item.reason})"
+                            )
                         )
                         addDetectorLog("AVISO TikTok WebView [${fallback.domain}]: ${res.item.reason}")
                         if (validatedLive.value == null) {
@@ -472,14 +531,16 @@ fun StreamRecorderMainScreen(
                     }
                     addDetectorLog(res.logLine)
                     val cur = validatedLive.value
-                    val enrichedLive = if (isTikTok && expectedTikTokUser.isNotBlank()) {
+                    val baseLive = if (isTikTok && expectedTikTokUser.isNotBlank()) {
                         res.live.copy(expectedUser = expectedTikTokUser)
                     } else res.live
+                    val enrichedLive = mergeVerifiedTikTokInfo(baseLive)
                     if (cur == null || enrichedLive.score >= cur.score) {
                         validatedLive.value = enrichedLive
                         validatedVariants.clear()
-                        validatedVariants.addAll(res.variants.map {
-                            if (isTikTok && expectedTikTokUser.isNotBlank()) it.copy(expectedUser = expectedTikTokUser) else it
+                        validatedVariants.addAll(res.variants.map { v ->
+                            val withExp = if (isTikTok && expectedTikTokUser.isNotBlank()) v.copy(expectedUser = expectedTikTokUser) else v
+                            mergeVerifiedTikTokInfo(withExp)
                         })
                         statusBanner = if (isTikTok && tikTokInfo?.ok == false) {
                             "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
@@ -521,14 +582,25 @@ fun StreamRecorderMainScreen(
             r.steps.forEach { addDetectorLog(it) }
             if (r.rawResponse.isNotBlank()) addDetectorLog("RAW TikTok: ${r.rawResponse.take(500)}")
 
+            // Propagar siempre room_id/usuario/calidad verificados a un stream ya detectado por WebView
+            val existingWebView = validatedLive.value
+            if (existingWebView != null) {
+                val updated = mergeVerifiedTikTokInfo(existingWebView, r)
+                validatedLive.value = updated
+                val updatedList = validatedVariants.map { mergeVerifiedTikTokInfo(it, r) }
+                validatedVariants.clear()
+                validatedVariants.addAll(updatedList)
+            }
+
             if (r.ok && r.isLive && r.m3u8Url.isNotBlank()) {
                 val fmt = ManifestParser.detectFormatFromUrl(r.m3u8Url)
+                val preservedRes = r.resolution.ifBlank { existingWebView?.resolution.orEmpty() }
                 val item = StreamQuality(
                     id = "TT_${r.roomId}",
                     url = r.m3u8Url,
                     pageUrl = normalized,
                     label = r.qualityLabel,
-                    resolution = r.resolution,
+                    resolution = preservedRes,
                     bitrateKbps = r.bitrateKbps,
                     format = if (fmt == StreamFormat.HTTP) StreamFormat.HLS else fmt,
                     source = StreamSource.YT_DLP,
@@ -547,7 +619,8 @@ fun StreamRecorderMainScreen(
                 validatedVariants.add(item)
                 statusBanner = "Live detectado: @${r.resolvedUser} • ${r.qualityLabel}"
             } else if (validatedLive.value != null) {
-                statusBanner = "Aviso: no verificado por yt-dlp, pero WebView detectó stream activo"
+                val rid = r.roomId.ifBlank { "-" }
+                statusBanner = "Aviso: no verificado por yt-dlp (room_id=$rid), pero WebView detectó stream activo"
             } else if (r.status == "UNVERIFIED") {
                 statusBanner = "No pude verificar con yt-dlp; sigue reproduciendo o pulsa 'Grabar de todas formas'"
             } else {
@@ -1017,6 +1090,39 @@ fun StreamRecorderMainScreen(
         }
     }
 
+    pendingMismatchPrompt?.let { (warnMsg, onProceed) ->
+        AlertDialog(
+            onDismissRequest = { pendingMismatchPrompt = null },
+            title = { Text("Usuario no coincide") },
+            text = {
+                Text(
+                    "$warnMsg\n\n¿Seguro que quieres grabar este stream de todas formas?",
+                    fontSize = 13.sp,
+                    color = ComposeColor(0xFFEAECEF)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingMismatchPrompt = null
+                        onProceed()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ComposeColor(0xFFF9A825),
+                        contentColor = ComposeColor.Black
+                    )
+                ) {
+                    Text("Grabar de todas formas", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMismatchPrompt = null }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
     pendingUsernameForPlatform?.let { uname ->
         AlertDialog(
             onDismissRequest = { pendingUsernameForPlatform = null },
@@ -1241,18 +1347,22 @@ fun StreamRecorderMainScreen(
                                 Button(
                                     onClick = {
                                         showQualitySheet = false
-                                        val overrideStream = validatedLive.value ?: StreamQuality(
-                                            id = "TT_FORCE_${tt.expectedUser}",
+                                        val overrideStream = validatedLive.value?.let { mergeVerifiedTikTokInfo(it, tt) } ?: StreamQuality(
+                                            id = "TT_FORCE_${tt.roomId.ifBlank { tt.expectedUser }}",
                                             url = tt.inputUrl,
                                             pageUrl = tt.inputUrl,
-                                            label = "Best",
+                                            label = tt.qualityLabel.ifBlank { "Best" },
+                                            resolution = tt.resolution,
+                                            bitrateKbps = tt.bitrateKbps,
                                             format = StreamFormat.HLS,
                                             source = StreamSource.YT_DLP,
                                             headers = StreamSniffer.buildHeaders(tt.inputUrl, customUserAgent = currentBrowserUa()),
-                                            channelHint = tt.expectedUser,
+                                            titleHint = tt.title,
+                                            channelHint = tt.resolvedUser.ifBlank { tt.expectedUser },
+                                            roomId = tt.roomId,
                                             expectedUser = tt.expectedUser,
                                             resolvedUser = tt.resolvedUser,
-                                            isLive = false
+                                            isLive = tt.isLive
                                         )
                                         val eng = if (validatedLive.value != null) selectedRecordEngine else RecordEngine.YT_DLP
                                         startRecordingRequest(
@@ -1273,17 +1383,30 @@ fun StreamRecorderMainScreen(
                     Spacer(Modifier.height(8.dp))
                 }
 
-                val mainLive = validatedLive.value
-                if (mainLive == null) {
+                val mainLiveRaw = validatedLive.value
+                if (mainLiveRaw == null) {
                     Text(
                         "Aún no se detectó el live, sigue reproduciendo",
                         color = ComposeColor(0xFFB0B8C8),
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
+                    val mainLive = mergeVerifiedTikTokInfo(mainLiveRaw)
                     val forceMain = tikTokInfo != null && tikTokInfo?.ok == false
+                    val engineDecision = RecordingService.previewEngineDecision(selectedRecordEngine, mainLive, tools.ffmpeg)
+                    val mismatchWarn = userMismatchWarning(mainLive)
+                    val displayUser = mainLive.resolvedUser
+                        .ifBlank { mainLive.expectedUser }
+                        .ifBlank { mainLive.channelHint }
+                        .removePrefix("@")
+                        .ifBlank { "-" }
+                    val displayExpected = mainLive.expectedUser.removePrefix("@")
+                    val displayRoomId = mainLive.roomId.ifBlank { "-" }
+                    val displayRes = mainLive.resolution.ifBlank { "No detectada" }
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = AppDarkColors.surfaceVariant),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (mismatchWarn != null) ComposeColor(0xFF4A251B) else AppDarkColors.surfaceVariant
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
@@ -1302,13 +1425,39 @@ fun StreamRecorderMainScreen(
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text("Live detectado — ${mainLive.displayQuality}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                 Text(
-                                    "${mainLive.domain} • ${mainLive.format.name} • ${mainLive.source.label}",
+                                    "Usuario: @$displayUser" +
+                                        if (displayExpected.isNotBlank() && !displayExpected.equals(displayUser, ignoreCase = true)) {
+                                            " (esperado: @$displayExpected)"
+                                        } else "",
+                                    fontSize = 11.sp,
+                                    color = if (mismatchWarn != null) ComposeColor(0xFFFFAB91) else AppDarkColors.onSurface
+                                )
+                                Text(
+                                    "room_id: $displayRoomId • Resolución: $displayRes",
+                                    fontSize = 11.sp,
+                                    color = ComposeColor(0xFFD0D7E2)
+                                )
+                                Text(
+                                    "Motor: ${engineDecision.engine.label} • ${mainLive.format.name} • ${mainLive.source.label}",
                                     fontSize = 11.sp,
                                     color = if (forceMain) ComposeColor(0xFFFFD54F) else ComposeColor(0xFF81C784)
                                 )
+                                Text(
+                                    "Host: ${mainLive.domain.ifBlank { "-" }}",
+                                    fontSize = 10.sp,
+                                    color = ComposeColor(0xFF9AA4B2)
+                                )
+                                if (mismatchWarn != null) {
+                                    Text(
+                                        "⚠ $mismatchWarn",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = ComposeColor(0xFFFFD54F)
+                                    )
+                                }
                                 if (mainLive.validationReason.isNotBlank()) {
                                     Text(mainLive.validationReason, fontSize = 10.sp, color = ComposeColor(0xFFB0B8C8))
                                 }
@@ -1321,7 +1470,8 @@ fun StreamRecorderMainScreen(
                         Spacer(Modifier.height(8.dp))
                         Text("Otras calidades (${validatedVariants.size}):", fontSize = 12.sp, color = ComposeColor(0xFFB0B8C8))
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            validatedVariants.take(8).forEach { variant ->
+                            validatedVariants.take(8).forEach { rawVariant ->
+                                val variant = mergeVerifiedTikTokInfo(rawVariant)
                                 OutlinedButton(
                                     onClick = {
                                         showQualitySheet = false

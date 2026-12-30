@@ -195,7 +195,7 @@ class RecordingService : Service() {
         val initLogs = mutableListOf(
             header,
             "[1/5] Entrada: $pageUrl",
-            "[2/5] Datos: esperado=@${req.stream.expectedUser.removePrefix("@").ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.removePrefix("@").ifBlank { channelRaw }} room_id=${req.stream.roomId.ifBlank { "-" }} is_live=${req.stream.isLive}",
+            "[2/5] Datos: esperado=@${req.stream.expectedUser.removePrefix("@").ifBlank { "-" }} resuelto=@${req.stream.resolvedUser.removePrefix("@").ifBlank { channelRaw }} room_id=${req.stream.roomId.ifBlank { "-" }} is_live=${req.stream.isLive} res=${req.stream.resolution.ifBlank { "-" }} calidad=${req.stream.displayQuality}",
             "[3/5] Modo=${req.startMode.logValue} • Motor=$engineLabel"
         )
         if (req.engine == RecordEngine.FFMPEG && currentEngine != RecordEngine.FFMPEG) {
