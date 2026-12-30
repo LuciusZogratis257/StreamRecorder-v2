@@ -256,6 +256,8 @@ object SuperLiveResolver {
             )
             conn.setRequestProperty("sec-ch-ua-mobile", "?1")
             conn.setRequestProperty("sec-ch-ua-platform", "\"Android\"")
+            val secFetchSite = if (base.contains(host)) "same-site" else "cross-site"
+            conn.setRequestProperty("sec-fetch-site", secFetchSite)
             conn.setRequestProperty("sec-fetch-mode", "cors")
             conn.setRequestProperty("sec-fetch-dest", "empty")
             conn.setRequestProperty("user-agent", SuperLiveConfig.UA)
@@ -289,8 +291,9 @@ object SuperLiveResolver {
 
     private fun extractAppId(tok: String): String {
         if (tok.length <= 3) throw IllegalStateException("Token corto")
-        val b64 = tok.substring(3)
-        val decoded = Base64.decode(b64, Base64.NO_WRAP)
+        val b64 = tok.substring(3).trim()
+        val padded = b64 + "=".repeat((4 - b64.length % 4) % 4)
+        val decoded = Base64.decode(padded, Base64.NO_WRAP)
         val inflater = Inflater()
         try {
             inflater.setInput(decoded)
